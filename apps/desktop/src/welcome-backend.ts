@@ -174,8 +174,8 @@ export function connectDesktopWelcome(
             await send(new URL('/api/pools/refresh', origin).href, {
               method: 'POST',
               redirect: 'error',
-              headers: { cookie },
-              signal: AbortSignal.timeout(3000),
+              headers: { cookie, origin },
+              signal: AbortSignal.timeout(10_000),
             })
           } catch (refreshError) {
             // Pool refresh is best-effort; storing the credential already succeeded.
