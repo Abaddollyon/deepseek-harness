@@ -21,8 +21,11 @@
   en: f2971fdb57873793
   zh: 051c2ee5f5d60f38
 /deepseek-ai-dsh-tools/use-this-package/compose-registries:
-  en: c1dbe13bd196237a
-  zh: 29953981f2fb80d4
+  en: 4a68bab512c5663b
+  zh: 55824b2356bd27ba
+/deepseek-ai-dsh-tools/use-this-package/defer-tool-declarations:
+  en: 17e3490f55b8ad7b
+  zh: 42fbd0d0a216d7e7
 /deepseek-ai-dsh-tools/use-this-package/offer-tools-to-individual-agents:
   en: 01c0298c034009a5
   zh: 106c1d20d4312177
@@ -42,8 +45,8 @@
   en: 11697e4f03b60ad6
   zh: 45e4dfaeeed6dd3a
 /deepseek-ai-dsh-tools/understand-the-implementation/source-map:
-  en: c84248c82891c490
-  zh: c354880f522f9f3d
+  en: 8f202256abfd64a4
+  zh: 7b78e6a046ebcaed
 /deepseek-ai-dsh-tools/understand-the-implementation/execution-and-cancellation:
   en: 5f289c5a05345776
   zh: c2b488e03fa38deb
@@ -71,6 +74,18 @@
 /deepseek-ai-dsh-tools/model-experience/normal-tool-schemas/kv-cache-effect:
   en: 7c5e75964e020b2c
   zh: d50d0402d15232d9
+/deepseek-ai-dsh-tools/model-experience/name-only-tool-index-and-tool-search:
+  en: 346946fb54bff891
+  zh: 571217660ff5fccc
+/deepseek-ai-dsh-tools/model-experience/name-only-tool-index-and-tool-search/what-the-model-sees:
+  en: f519aadb1098b229
+  zh: 428410cf30416779
+/deepseek-ai-dsh-tools/model-experience/name-only-tool-index-and-tool-search/token-effect:
+  en: 05b1a478c182d94e
+  zh: ffe002a3e12bc747
+/deepseek-ai-dsh-tools/model-experience/name-only-tool-index-and-tool-search/kv-cache-effect:
+  en: 56a721a1e5a5d8af
+  zh: 34add5b623ca5b5b
 /deepseek-ai-dsh-tools/model-experience/tool-call-history-and-results:
   en: a8503137ad03720c
   zh: 611a2dadf7c0c706
@@ -84,8 +99,8 @@
   en: 2fbf2175168e8244
   zh: ad59a120b54a0996
 /deepseek-ai-dsh-tools/known-limitations-and-deferred-work:
-  en: 1b4f7507610e548a
-  zh: bc2589abc700fc01
+  en: f9082522dbbd5b8a
+  zh: 21f67f04318ba7a6
 /deepseek-ai-dsh-tools/known-limitations-and-deferred-work/dev-note:
   en: e67f633dc6fe7773
   zh: 3bb0c20c93f16f98

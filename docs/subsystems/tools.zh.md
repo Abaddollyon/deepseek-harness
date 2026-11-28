@@ -215,6 +215,26 @@ interface ToolRestriction {
 }
 ```
 
+## `ToolDeferPolicy` — 仅按名称列出的工具
+
+`ToolDeferPolicy` 使工具在保持已注册且可调用的同时，不将其完整声明写入作用域的提示词。部署默认值是 `dsh-tools` 配置行的 `defer` 字段；`ToolsService.deferAs()` 可为某条作用域链覆盖它，以最近声明为准。只要作用域延迟了任意可见工具，`ToolsService` 就会将保留的 `tool_search` 查询工具附加到该作用域的注册项中。在提供 `deferredIndex()` 的根注册表（`NativeToolRegistry`）下，`ctx.tools` 会从未激活延迟工具的模型可见工具 schema 中隐藏它们，并发布 `tools:deferred` 索引段；一次直接 `tool_search` 调用会为该 agent 激活找到的工具，使下一次请求头声明它们，而在 `agent/created` 时注册表会从最近一次记录的请求头恢复该 agent 的激活状态。在 `PtcToolRegistry` 下，`tool_search` 是程序绑定，延迟工具会出现在 SDK 的 `More tools` 段中。
+
+```ts type-equiv
+/**
+ * Which visible tools a scope defers. A tool is deferred when its definition
+ * sets `deferLoading` or its name matches `include`, and its name matches no
+ * `exclude` pattern. Patterns match whole tool names; `*` matches any run of
+ * characters, including none. An on-demand MCP server's loader
+ * (`mcp__<server>__load_tools`) is never deferred, whatever the patterns say.
+ */
+interface ToolDeferPolicy {
+  /** Name patterns of tools listed by name only. */
+  readonly include?: readonly string[]
+  /** Name patterns kept fully declared even when `include` or `deferLoading` defers them. */
+  readonly exclude?: readonly string[]
+}
+```
+
 <a id="tool-registries-roots-and-model-steps"></a>
 
 ## 工具注册表、根注册表与模型步骤
@@ -261,6 +281,35 @@ interface ToolRegistry {
    * @throws ToolCompositionError when an inclusion cycles, or, for `ctx.tools`, when a name has several definitions.
    */
   getAll(scope?: ScopeKey): readonly ToolDefinition[]
+  /**
+   * Render the name-only index of a scope's deferrable tools as the registry's
+   * `tools:deferred` section. Presence also tells `ctx.tools` to omit
+   * unactivated deferred tools from model-facing tool schemas until a direct
+   * `tool_search` call activates them. Absent renders no such section and
+   * declares every entry `getAll()` returns (a PTC root lists deferred tools
+   * in its own SDK section, and a custom root without deferral declares every tool).
+   * @param tools - the scope's deferrable tools, activated or not.
+   * @returns the section text.
+   */
+  deferredIndex?(tools: readonly ToolDefinition[]): string
+  /**
+   * Render declarations in the format a program running under this registry
+   * reads: `tool_search` called from a program, and the argument error of a
+   * deferred tool a program called. Absent, or for a direct call, `ctx.tools`
+   * renders JSON schemas.
+   * @param tools - the tools to declare.
+   * @returns the declaration text.
+   */
+  programDeclarations?(tools: readonly ToolDefinition[]): string
+  /**
+   * List the bindings a program running under this registry calls for one
+   * scope or model step, so `tool_search` inside a program searches the same
+   * step-pinned bindings the program runs against.
+   * @param scope - viewing scope without a model step.
+   * @param toolStep - model step whose Agent views the bindings.
+   * @returns binding definitions.
+   */
+  bindings?(scope?: ScopeKey, toolStep?: ToolStep): readonly ToolDefinition[]
 }
 ```
 
@@ -704,6 +753,36 @@ register(tool: ToolDefinition): () => void
  * when the source itself offers several definitions under one of them, or when the source includes this service.
  */
 include(registry: Pick<ToolRegistry, 'get' | 'getAll'>): () => void
+
+/**
+ * List the calling scope's tools named by `policy` by name only instead of
+ * applying the deployment default policy. Nearest scope on the chain wins,
+ * so a preset's standing declaration covers every agent joined under it.
+ * Scoped only, and one declaration per scope.
+ * @param policy - include and exclude name patterns.
+ * @returns the exact disposer that restores the deployment default.
+ * @throws when called on an unscoped context, a pattern is empty, or the scope already declared a policy.
+ */
+deferAs(policy: ToolDeferPolicy): () => void
+
+/**
+ * Sort one scope's capability definitions into declared and listed by name
+ * only. `tool_search` and `run_code` are never deferred.
+ * @param scope - the viewing agent, or undefined for the unscoped view.
+ * @param definitions - the scope's visible definitions for one step.
+ * @returns the deferrable names and those the agent has not activated.
+ */
+deferralOf(scope: ScopeKey | undefined, definitions: readonly ToolDefinition[]): ToolDeferral
+
+/**
+ * Attach a deferred tool's declaration to its argument error, because the
+ * model calling it may never have read that declaration. A call inside a
+ * program gets its registry's SDK format, a direct call the JSON schema.
+ * @param error - the tool's argument validation failure.
+ * @param exec - the failed call.
+ * @returns the error, extended when the tool is deferred for the caller.
+ */
+explainArgsError(error: ToolArgsError, exec: ToolExecution): ToolArgsError
 
 /**
  * Restrict inherited tools for the calling scope. Restrictions intersect;

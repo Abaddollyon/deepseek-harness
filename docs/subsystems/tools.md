@@ -753,6 +753,36 @@ register(tool: ToolDefinition): () => void
 include(registry: Pick<ToolRegistry, 'get' | 'getAll'>): () => void
 
 /**
+ * List the calling scope's tools named by `policy` by name only instead of
+ * applying the deployment default policy. Nearest scope on the chain wins,
+ * so a preset's standing declaration covers every agent joined under it.
+ * Scoped only, and one declaration per scope.
+ * @param policy - include and exclude name patterns.
+ * @returns the exact disposer that restores the deployment default.
+ * @throws when called on an unscoped context, a pattern is empty, or the scope already declared a policy.
+ */
+deferAs(policy: ToolDeferPolicy): () => void
+
+/**
+ * Sort one scope's capability definitions into declared and listed by name
+ * only. `tool_search` and `run_code` are never deferred.
+ * @param scope - the viewing agent, or undefined for the unscoped view.
+ * @param definitions - the scope's visible definitions for one step.
+ * @returns the deferrable names and those the agent has not activated.
+ */
+deferralOf(scope: ScopeKey | undefined, definitions: readonly ToolDefinition[]): ToolDeferral
+
+/**
+ * Attach a deferred tool's declaration to its argument error, because the
+ * model calling it may never have read that declaration. A call inside a
+ * program gets its registry's SDK format, a direct call the JSON schema.
+ * @param error - the tool's argument validation failure.
+ * @param exec - the failed call.
+ * @returns the error, extended when the tool is deferred for the caller.
+ */
+explainArgsError(error: ToolArgsError, exec: ToolExecution): ToolArgsError
+
+/**
  * Restrict inherited tools for the calling scope. Restrictions intersect;
  * the scope's own registrations and inclusions stay visible. `allow` names
  * must be ones an inherited registration or inclusion can offer; an

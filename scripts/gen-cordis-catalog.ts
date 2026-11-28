@@ -1366,6 +1366,7 @@ export const TYPE_LINK_EXEMPTIONS: Readonly<Record<string, string>> = {
   AgentTerminalRequest: 'Agent terminal allocation fields are owned by packages/api/terminal-controller/README.md',
   TerminalScreenRequest: 'Browser terminal screen reads are owned by packages/api/terminal-controller/README.md',
   TerminalScreenPage: 'Browser terminal screen reads are owned by packages/api/terminal-controller/README.md',
+  ToolDeferral: 'deferred-tool partition is owned by packages/core/tools/README.md',
 }
 
 /** Repository data policy consumed by the Cordis catalog projector. */

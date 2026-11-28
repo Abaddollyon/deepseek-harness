@@ -7,11 +7,11 @@ kind: "package-reference"
 
 [English](README.md) | 中文
 
-> **已弃用：** 新配置请直接挂载 `@deepseek-ai/dsh-tool-registry-native` 或 `@deepseek-ai/dsh-tool-registry-ptc`。现有配置仍受支持。迁移时，将本选择器条目替换为对应的根注册表条目，并移除 `config.mode`；不要在同一作用域同时加载两者。
+> **`mode` 已弃用：** 新配置请直接挂载 `@deepseek-ai/dsh-tool-registry-native` 或 `@deepseek-ai/dsh-tool-registry-ptc`。现有配置仍受支持。迁移时，用对应的根注册表条目替代 `config.mode`，本条目只保留 `defer`；不要在同一作用域以两种方式选择根注册表。`defer` 未弃用。
 
 ## 概述
 
-现有 [agent preset](../../preset/agent-preset-registry/README.zh.md) 可以继续使用 `dsh-agent-tool-presentation`，选择模型看到全部原生工具 schema，还是只有带生成 SDK 的 `run_code`。每个 preset 可独立选择，因此 native 与 PTC agent 可以共享同一进程，而不共享工具目录。选择 `ptc` 需要兼容的 PTC 运行时。使用本包时 `mode` 字段为必填；省略本包则沿用部署默认值。
+现有 [agent preset](../../preset/agent-preset-registry/README.zh.md) 可以继续使用 `dsh-agent-tool-presentation`，选择模型看到全部原生工具 schema，还是只有带生成 SDK 的 `run_code`。每个 preset 可独立选择，因此 native 与 PTC agent 可以共享同一进程，而不共享工具目录。选择 `ptc` 需要兼容的 PTC 运行时。preset 也可以用 `defer` 只列出工具名称，模型再通过 `tool_search` 展开。这一行必须设置 `mode`、`defer` 或两者；省略本包则沿用部署默认值。
 
 ## 目录
 
@@ -35,13 +35,17 @@ kind: "package-reference"
 - name: '@deepseek-ai/dsh-agent-tool-presentation'
   config:
     mode: ptc
+    defer:
+      include: ['mcp__*', 'cua_driver_native__*']
+      exclude: []
 ```
 
 | 字段 | 默认值 | 含义 |
 |---|---|---|
-| `mode` | 必填 | `native`——每个 schema；`ptc`——`run_code` 加生成 SDK |
+| `mode` | 继承的根注册表 | `native`——每个 schema；`ptc`——`run_code` 加生成 SDK |
+| `defer` | 部署默认值 | 只列名称的工具：带 `*` 通配的 `include` 与 `exclude` 名称模式，与 [`dsh-tools`](../tools/README.zh.md#defer-tool-declarations) 那一行相同 |
 
-生成的[配置目录](../../../docs/config-catalog.zh.md#deepseek-aidsh-agent-tool-presentation)是每个受支持字段的穷尽式真源。`mode` 是必填而非有默认值，因为不带这一行的 preset 会继承部署默认值。
+生成的[配置目录](../../../docs/config-catalog.zh.md#deepseek-aidsh-agent-tool-presentation)是每个受支持字段的穷尽式真源。两个字段都未设置的行会在挂载时失败，因为不带这一行的 preset 已经继承部署默认值。
 
 ### PTC 模式需要什么
 
@@ -49,7 +53,7 @@ kind: "package-reference"
 
 ### 每个 agent 只声明一次呈现方式
 
-一个 agent 只声明一次呈现方式。同一份组装里的第二次声明会被拒绝而不是合并：对「模型看到哪种形态」给出两个答案是矛盾，不是覆盖。
+一个 agent 只声明一次呈现方式和一次延迟策略。同一份组装里对其中任一项的第二次声明会被拒绝而不是合并：对「模型看到哪种形态」给出两个答案是矛盾，不是覆盖。
 
 -----
 
@@ -69,11 +73,11 @@ kind: "package-reference"
 
 | 文件 | 职责 |
 |---|---|
-| [`src/index.ts`](src/index.ts) | 插件入口：`mode` 配置、在挂载作用域中挂载原生或 PTC 根注册表插件的 `apply` |
+| [`src/index.ts`](src/index.ts) | 插件入口：`mode` 与 `defer` 配置、把 `ctx.tools.deferAs` 与所选根注册表插件接到挂载作用域的 `apply` |
 
 ### 行为说明
 
-选中的子插件在所需服务可用时安装其根注册表。安装后，卸载子插件或其运行时会使选中的根注册表不可用，直到安装了替代根注册表；调用不会回退到继承的根注册表。
+`defer` 立即生效。`deferAs` 本身就是 effect，因此该声明随这一行撤销，无需第二个包装层拥有它。选中的子插件在所需服务可用时安装其根注册表。安装后，卸载子插件或其运行时会使选中的根注册表不可用，直到安装了替代根注册表；调用不会回退到继承的根注册表。
 
 </details>
 
@@ -95,7 +99,7 @@ kind: "package-reference"
 <a id="model-experience"></a>
 ## 模型体验
 
-通过它挂载的根注册表间接影响——这一行只在原生与 PTC 注册表之间选择，本身不注册任何提示词、schema 或结果。
+通过它挂载的根注册表与在 `dsh-tools` 中配置的延迟策略间接影响——这一行只配置 `dsh-tools` 及其根注册表拥有的投影，本身不注册任何提示词、schema 或结果。
 
 #### KV Cache 影响
 

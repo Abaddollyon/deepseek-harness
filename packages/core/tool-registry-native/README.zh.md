@@ -66,7 +66,7 @@ Agent 步骤使用 [agent-loop 并发配置](../agent-loop/README.zh.md)，循�
 
 #### 模型看到什么
 
-每个可见工具的 `name`、`description` 和 JSON Schema 参数；不会增加提示词章节。
+每个可见工具的 `name`、`description` 和 JSON Schema 参数；不会增加注册表自有的提示词章节。作用域延迟的工具在直接调用 `tool_search` 激活它之前不出现，由注册表的 `tools:deferred` 段列出其名称（[延迟工具声明](../tools/README.zh.md#defer-tool-declarations)）。
 
 #### Token 影响
 
