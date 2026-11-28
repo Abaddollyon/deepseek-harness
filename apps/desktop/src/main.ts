@@ -224,13 +224,19 @@ interface RuntimeResources {
 
 function runtimeResources(): RuntimeResources {
   const development = !app.isPackaged
-  const node = process.execPath
+  const linuxPrimaryNode = !development && process.platform === 'linux'
+    ? join(process.resourcesPath, 'runtime', 'primary-runtime', 'dependencies', 'node', 'bin', 'node')
+    : undefined
+  const node = linuxPrimaryNode !== undefined && existsSync(linuxPrimaryNode) ? linuxPrimaryNode : process.execPath
   const nodeBin = development ? join(app.getAppPath(), 'scripts', 'node-bin') : join(process.resourcesPath, 'runtime', 'bin')
   const pnpm = (development ? process.env.DSH_DESKTOP_PNPM_ENTRY : undefined)
     ?? (development ? join(app.getAppPath(), 'node_modules', 'pnpm', 'bin', 'pnpm.mjs')
       : join(process.resourcesPath, 'runtime', 'primary-runtime', 'dependencies', 'pnpm', 'bin', 'pnpm.mjs'))
+  const linuxDsh = !development && process.platform === 'linux' ? join(process.resourcesPath, 'dsh') : undefined
   const dsh = (development ? process.env.DSH_DESKTOP_DSH_DIR : undefined)
-    ?? (development ? join(app.getAppPath(), '.desktop-build', 'development', 'project') : join(app.getAppPath(), 'dsh'))
+    ?? (development
+      ? join(app.getAppPath(), '.desktop-build', 'development', 'project')
+      : (linuxDsh !== undefined && existsSync(linuxDsh) ? linuxDsh : join(app.getAppPath(), 'dsh')))
   const nativeRoot = development ? app.getAppPath() : join(process.resourcesPath, 'app.asar.unpacked')
   const frameReceiverPath = join(nativeRoot, 'lib', 'native', `${process.platform}-${process.arch}`, 'frame-forwarding.node')
   const editionDir = development ? undefined : join(process.resourcesPath, 'edition')

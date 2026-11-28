@@ -1,5 +1,6 @@
 /** Launch the Desktop profile through the Web application and report its URL to Electron. */
 
+import { existsSync, readFileSync } from 'node:fs'
 import { delimiter, isAbsolute, join } from 'node:path'
 import { parseArgs } from 'node:util'
 import { randomUUID } from 'node:crypto'
@@ -19,6 +20,21 @@ import { installPlatformSessionPublisher } from './platform-session.ts'
 import { installOperationDiagnostics } from './operation-diagnostics.ts'
 import { DesktopAuthenticationEnd, receiveDesktopSecret } from './authentication.ts'
 import * as DesktopAuthentication from '@deepseek-ai/dsh-host-authentication-desktop'
+
+function resolveInstallAnchor(runtimeDir: string): string {
+  const runtimeManifest = join(runtimeDir, 'package.json')
+  if (existsSync(runtimeManifest)) {
+    try {
+      const parsed = JSON.parse(readFileSync(runtimeManifest, 'utf8')) as { readonly dependencies?: unknown }
+      if (parsed.dependencies !== null && typeof parsed.dependencies === 'object' && '@deepseek-ai/dsh' in parsed.dependencies) {
+        return runtimeManifest
+      }
+    } catch (error) {
+      console.error('desktop-host: failed to inspect runtime manifest, falling back to dsh anchor', error)
+    }
+  }
+  return join(runtimeDir, 'node_modules', '@deepseek-ai', 'dsh', 'package.json')
+}
 
 async function main(): Promise<void> {
   const runId = randomUUID() as PluginOperationRunId
@@ -51,7 +67,7 @@ async function main(): Promise<void> {
   if (receiverPath !== undefined && !isAbsolute(receiverPath)) throw new Error('--frame-receiver-path must be absolute')
   // Set before the launch-environment snapshot and profile evaluation; empty means the payload sits beside the runtime directory.
   process.env.DSH_PRIMARY_RUNTIME = process.argv[4] || join(runtimeDir, '..', 'runtime', 'primary-runtime')
-  const installAnchor = join(runtimeDir, 'node_modules', '@deepseek-ai', 'dsh', 'package.json')
+  const installAnchor = resolveInstallAnchor(runtimeDir)
   const profile = loadProfileDirectory('dsh', projectDir, installAnchor)
   reportSkippedBundles('dsh', profile)
   const application = runProfile({

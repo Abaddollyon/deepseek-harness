@@ -13,6 +13,8 @@ done
 resources=$(CDPATH= cd -- "$(dirname -- "$launcher")/../../.." && pwd -P)
 if [ "$(uname -s)" = "Darwin" ] || [ -x "$resources/../MacOS/DeepSeek Harness" ]; then
   ELECTRON_RUN_AS_NODE=1 exec "$resources/../MacOS/DeepSeek Harness" --expose-internals "$resources/app.asar/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js" "$@"
+elif [ -x "$resources/runtime/primary-runtime/dependencies/node/bin/node" ] && [ -d "$resources/dsh" ]; then
+  ELECTRON_RUN_AS_NODE=1 exec "$resources/runtime/primary-runtime/dependencies/node/bin/node" --expose-internals "$resources/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js" "$@"
 else
   ELECTRON_RUN_AS_NODE=1 exec "$resources/../DeepSeek Harness" --expose-internals "$resources/app.asar/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js" "$@"
 fi

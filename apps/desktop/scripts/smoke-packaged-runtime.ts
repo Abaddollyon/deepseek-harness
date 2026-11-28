@@ -70,7 +70,12 @@ async function main(): Promise<void> {
   const descriptor = await verifyDesktopRuntime(paths.dsh, readDesktopRuntime(paths.dsh).release.version,
     resolveDesktopPackageTarget(target))
   if (target === 'win-x64' && !values.unsigned) await verifyWindowsCode(application)
-  await smokePreparedRuntime(join(resources, 'app.asar', 'dsh'), executable, join(resources, 'runtime'), descriptor, {
+  const runtimeDir = join(resources, 'runtime')
+  const packagedDsh = target === 'linux-x64' ? join(resources, 'dsh') : join(resources, 'app.asar', 'dsh')
+  const packagedNode = target === 'linux-x64'
+    ? join(runtimeDir, 'primary-runtime', 'dependencies', 'node', 'bin', 'node')
+    : executable
+  await smokePreparedRuntime(packagedDsh, packagedNode, runtimeDir, descriptor, {
     skipOfficeSmoke: edition?.stripLibreOffice === true,
   })
 }
