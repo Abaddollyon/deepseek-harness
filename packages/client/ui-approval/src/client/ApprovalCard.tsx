@@ -1,5 +1,5 @@
 /** Shared approval presentation; each caller retains its decision policy and answer channel. */
-import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
+import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
 import { Button, StateDot } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { FactoryComponentPropsOf } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type {} from './contract/slots.ts'
@@ -18,6 +18,16 @@ export function ApprovalCard(props: FactoryComponentPropsOf<'conversation.approv
 function ApprovalFlow(props: FactoryComponentPropsOf<'conversation.approval.card'>) {
   const { requestKey, title, description, subject, warning, allowLabel, canAnswer, onAllow, onReject, onAlways, t } = props
   const detail = props.callId === undefined ? null : props.renderSlot('conversation.approval.detail', { callId: props.callId })
+  const lead = (answered: boolean): ReactNode => {
+    const status = <><StateDot state={answered ? 'ongoing' : 'warning'} />{t('waiting')}</>
+    if (props.lead === undefined) return status
+    return props.renderSlot('conversation.approval.lead', {
+      toolName: props.lead.toolName,
+      ...(props.callId === undefined ? {} : { callId: props.callId }),
+      ...(props.lead.reason === undefined ? {} : { reason: props.lead.reason }),
+      answered,
+    }, { fallback: status })
+  }
   const Portal = props.useDocumentPortal()
   const [answered, setAnswered] = useState(false)
   const waiting = useRef(false)
@@ -44,6 +54,10 @@ function ApprovalFlow(props: FactoryComponentPropsOf<'conversation.approval.card
       || element.closest('input, textarea, select, [contenteditable="true"], [contenteditable=""]') !== null) return
     if (event.key !== 'Enter' && event.key !== 'Escape') return
     if (event.key === 'Enter' && element.closest('button, a[href], [role="button"]') !== null) return
+    // Plugin-owned seat content (a <summary>, an anchor without href, a
+    // tabIndex element) keeps its own keys: answering from inside it would
+    // approve on a key the user meant for that element.
+    if (element.closest('[data-approval-lead], [data-approval-detail]') !== null) return
     if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return
     event.preventDefault()
     event.stopPropagation()
@@ -58,7 +72,7 @@ function ApprovalFlow(props: FactoryComponentPropsOf<'conversation.approval.card
       onCompositionStartCapture={() => { composing.current = true }}
       onCompositionEndCapture={() => { composing.current = false; compositionEnded.current = true }}>
       <div className={subject === undefined ? css.card : `${css.card} ${css.withSubject}`}>
-        <div className={css.strip}><StateDot state={answered ? 'ongoing' : 'warning'} />{t('waiting')}</div>
+        <div className={css.strip} data-approval-lead="">{lead(answered)}</div>
         <div
           className={css.body}
           data-approval-scroll=""
@@ -75,7 +89,7 @@ function ApprovalFlow(props: FactoryComponentPropsOf<'conversation.approval.card
             {warning !== undefined && <ApprovalWarning warning={warning} Portal={Portal} />}
           </div>
           {description !== undefined && <p className={css.description}>{description}</p>}
-          {detail !== null && <div className={css.command}>{detail}</div>}
+          {detail !== null && <div className={css.command} data-approval-detail="">{detail}</div>}
         </div>
         <div className={css.actionRow}>
           <Button variant="outline" className={css.reject} disabled={answered} onClick={() => { answer(onReject) }}>

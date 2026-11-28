@@ -1,5 +1,5 @@
 /**
- * Deferred tools under the PTC executor: the SDK index and declaration
+ * Deferred tools under the PTC root registry: the SDK index and declaration
  * fragments, `tool_search` inside a program, the argument error a program
  * reads, and an SDK that ignores activations made while the scope presented
  * natively. The registry policy lives in the tools package's defer spec.
@@ -13,18 +13,18 @@ import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import { PtcInspectableValue, PtcRuntime } from '@deepseek-ai/dsh-ptc-runtime'
 import type { PtcRunRequest, PtcRunResult, PtcRunSpec } from '@deepseek-ai/dsh-ptc-runtime'
 import ToolRuntime, { RUN_CODE_NAME, defineTool } from '@deepseek-ai/dsh-tools'
-import { TOOL_SEARCH_NAME } from '@deepseek-ai/dsh-tools/pipeline'
+import { TOOL_SEARCH_NAME, ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
 import type { ToolDeferConfig, ToolExecutionResult } from '@deepseek-ai/dsh-tools'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import { executeModelToolFixture } from '@deepseek-ai/dsh-tool-testkit'
 import { provideWorkingDirectoryFixture } from '@deepseek-ai/dsh-agent-loop-testkit'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { Session, SessionId } from '@deepseek-ai/dsh-session'
-import * as PtcToolExecutor from '../src/index.ts'
+import * as PtcToolRegistry from '../src/index.ts'
 import { renderToolDeclarations } from '../src/ts-types.ts'
 import type { ToolSdkSchema } from '../src/ts-types.ts'
 
-const { renderToolsSdk } = PtcToolExecutor
+const { renderToolsSdk } = PtcToolRegistry
 const signal = new AbortController().signal
 
 /** A runtime whose program the test scripts through `behavior`. */
@@ -64,14 +64,19 @@ async function setup(mode: 'native' | 'ptc', defer?: ToolDeferConfig) {
   await ctx.plugin(SystemPrompt, {})
   await ctx.plugin(ToolRuntime, defer === undefined ? {} : { defer })
   await ctx.plugin(FakeRuntime)
-  if (mode === 'native') await ctx.plugin(NativeToolExecutor)
-  else await ctx.plugin(PtcToolExecutor)
+  if (mode === 'native') await ctx.plugin(NativeToolRegistry)
+  else await ctx.plugin(PtcToolRegistry)
   for (const name of ['bash', 'gbrain_query', 'gbrain_put_page', 'mcp__home__light_on']) register(ctx, name)
   return { ctx, runtime: ctx.ptcRuntime as FakeRuntime }
 }
 
-async function sdkOf(ctx: Context, scope?: Agent): Promise<string> {
-  const assembly = await ctx.systemPrompt.assemble(scope === undefined ? {} : { scope })
+function stepAgent(ctx: Context, id = 'step-agent'): Agent {
+  const session = Session.create(SessionId(id))
+  return { ctx, id: session.id, session } as Agent
+}
+
+async function sdkOf(ctx: Context, scope: Agent = stepAgent(ctx)): Promise<string> {
+  const assembly = await ctx.systemPrompt.assemble({ scope, toolStep: ToolStep.capture(ctx.tools, scope) })
   return assembly.sections.find(section => section.name === 'tools:sdk')?.text ?? ''
 }
 
@@ -80,8 +85,21 @@ async function wireNames(ctx: Context, scope?: Agent): Promise<string[]> {
   return assembly.tools.map(tool => tool.name)
 }
 
-function call(ctx: Context, name: string, args: Record<string, unknown>, agent?: Agent): Promise<ToolExecutionResult> {
-  return executeModelToolFixture(ctx, { signal, callId: ToolCallId('call-1'), name, arguments: args, ...agent ? { agent } : {} })
+function call(
+  ctx: Context,
+  name: string,
+  args: Record<string, unknown>,
+  agent?: Agent,
+  toolStep?: ToolStep,
+): Promise<ToolExecutionResult> {
+  return executeModelToolFixture(ctx, {
+    signal,
+    callId: ToolCallId('call-1'),
+    name,
+    arguments: args,
+    ...agent === undefined ? {} : { agent },
+    ...toolStep === undefined ? {} : { toolStep },
+  })
 }
 
 /** A program's printed text, as the runtime captures it. */
@@ -90,8 +108,8 @@ function printed(text: string): PtcRunResult {
 }
 
 /** The JSON object a binding delivers to the program, unwrapped from its inspection text. */
-function delivered<T>(value: unknown): T {
-  return (value instanceof PtcInspectableValue ? value.value : value) as T
+function delivered(value: unknown): unknown {
+  return value instanceof PtcInspectableValue ? value.value : value
 }
 
 function text(result: ToolExecutionResult): string {
@@ -161,7 +179,11 @@ describe('deferral under the PTC executor', () => {
 
     runtime.behavior = async (request) => {
       const functions = request.bindings[0]!.functions
-      const search = delivered<{ tools: string[]; unknown: string[]; declarations: string }>(await functions[TOOL_SEARCH_NAME]!({ names: ['gbrain_put_page', 'bash'] }))
+      const search = delivered(await functions[TOOL_SEARCH_NAME]!({ names: ['gbrain_put_page', 'bash'] })) as {
+        tools: string[]
+        unknown: string[]
+        declarations: string
+      }
       const written = await functions['gbrain_put_page']!({ value: 'v' })
       return printed(`${search.declarations}\n${JSON.stringify({ tools: search.tools, unknown: search.unknown, written }, null, 2)}`)
     }
@@ -171,8 +193,36 @@ describe('deferral under the PTC executor', () => {
     expect(text(result)).toContain('"tools": [\n    "gbrain_put_page"\n  ]')
     expect(text(result)).toContain('"unknown": [\n    "bash"\n  ]')
     expect(text(result)).toContain('"written": "gbrain_put_page:v"')
-    // A direct tool_search call is refused like any other non-transport call.
-    expect(text(await call(ctx, TOOL_SEARCH_NAME, { names: ['gbrain_put_page'] }))).toContain(`only \`${RUN_CODE_NAME}\` is callable directly`)
+    // A direct tool_search call is refused like any other program binding.
+    expect(text(await call(ctx, TOOL_SEARCH_NAME, { names: ['gbrain_put_page'] }))).toContain(
+      `unknown tool "${TOOL_SEARCH_NAME}"; tools you can call directly: ${RUN_CODE_NAME}`,
+    )
+  })
+
+  it('pins tool_search candidates inside a program to the model step\'s bindings', async () => {
+    const { ctx, runtime } = await setup('ptc', { include: ['gbrain_*', 'mcp__*'] })
+    const agent = stepAgent(ctx, 'pinned-defer')
+    const step = ToolStep.capture(ctx.tools, agent)
+    const sdk = (await ctx.systemPrompt.assemble({ scope: agent, toolStep: step }))
+      .sections.find(section => section.name === 'tools:sdk')?.text ?? ''
+    expect(sdk).toContain('- `gbrain_put_page`')
+    // Register a new deferred tool after the step pinned its bindings.
+    register(ctx, 'mcp__home__late_tool')
+    runtime.behavior = async (request) => {
+      const functions = request.bindings[0]!.functions
+      const search = delivered(
+        await functions[TOOL_SEARCH_NAME]!({ names: ['gbrain_put_page', 'mcp__home__late_tool'] }),
+      ) as { tools: string[]; unknown: string[] }
+      return printed(JSON.stringify(search))
+    }
+    const pinned = await call(ctx, RUN_CODE_NAME, { code: 'x', description: 'Search pinned bindings' }, agent, step)
+    expect(pinned.isError).toBe(false)
+    expect(JSON.parse(text(pinned))).toMatchObject({ tools: ['gbrain_put_page'], unknown: ['mcp__home__late_tool'] })
+
+    const nextStep = ToolStep.capture(ctx.tools, agent)
+    const next = await call(ctx, RUN_CODE_NAME, { code: 'x', description: 'Search next step bindings' }, agent, nextStep)
+    expect(next.isError).toBe(false)
+    expect(JSON.parse(text(next))).toMatchObject({ tools: ['gbrain_put_page', 'mcp__home__late_tool'], unknown: [] })
   })
 
   it('attaches the SDK declaration to a deferred tool\'s argument error inside a program', async () => {
@@ -200,7 +250,7 @@ describe('deferral under the PTC executor', () => {
     const result = await call(ctx, TOOL_SEARCH_NAME, { names: ['mcp__home__light_on'] }, agent)
     expect(text(result)).toContain('Declarations for mcp__home__light_on:\n[')
     expect(await wireNames(ctx, agent)).toContain('mcp__home__light_on')
-    await scoped.plugin(PtcToolExecutor)
+    await scoped.plugin(PtcToolRegistry)
     const sdk = await sdkOf(ctx, agent)
     expect(sdk).toContain('- `mcp__home__light_on` — The mcp__home__light_on tool.')
     expect(sdk).not.toContain('  mcp__home__light_on: {')

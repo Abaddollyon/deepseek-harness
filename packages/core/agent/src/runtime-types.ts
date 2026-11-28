@@ -329,8 +329,9 @@ declare module '@deepseek-ai/cordis' {
      * One message left the inbox inside its open turn. If the proposed step
      * is rejected, the claimed message ends here: it is neither discarded nor
      * re-emitted as a user/message, and the turn closes without a step.
-     * Lifecycle disposal that aborts the pre-step inserts the unstarted batch
-     * again at the front of the lists it came from.
+     * Lifecycle disposal or another failure that ends the turn before step
+     * start returns the unstarted batch to the front of `next-turn` unless
+     * the queue was cleared.
      * @param payload.agent - the agent whose inbox changed.
      * @param payload.message - the claimed message.
      * @param payload.turn - the owning turn.

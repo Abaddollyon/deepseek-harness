@@ -8,12 +8,24 @@ import { RUN_CODE_NAME, projectToolSchema } from '@deepseek-ai/dsh-tools'
 import type { ToolDefinition, ToolRegistry, ToolStep } from '@deepseek-ai/dsh-tools'
 import { ToolEntries, ToolExecutionPipeline, toolErrorMessage } from '@deepseek-ai/dsh-tools/pipeline'
 import { createRunCodeTransport, requirePtcRuntime, requireRuntimeLanguage } from './ptc.ts'
-import { renderToolsSdk } from './ts-types.ts'
+import { renderToolDeclarations, renderToolsSdk, type ToolSdkSchema } from './ts-types.ts'
 import { Config } from './config.ts'
 import { PtcCalls } from './ptc-calls.ts'
 import { CodeResetFailedError } from './errors.ts'
 
 const PTC_ONLY_INSTRUCTION = `\`${RUN_CODE_NAME}\` is the only tool you can call directly — a tool call naming any other tool fails. Reach every tool the SDK declares below from inside the program.`
+
+/**
+ * Project definitions onto the SDK contract: the model-facing schema plus the canonical output schema.
+ * @param tools - the definitions to declare.
+ * @returns one SDK schema per definition.
+ */
+function sdkSchemas(tools: readonly ToolDefinition[]): ToolSdkSchema[] {
+  return tools.map(definition => ({
+    ...projectToolSchema(definition, false),
+    output: definition.output.schema,
+  }))
+}
 
 /** Entry, runtime, and limits of one PTC registry. */
 export interface PtcToolRegistryOptions {
@@ -119,17 +131,32 @@ export class PtcToolRegistry implements ToolRegistry {
   }
 
   /**
-   * Render TypeScript declarations for the bindings a step's programs call.
+   * Render TypeScript declarations for the bindings a step's programs call,
+   * with a name-only index of the scope's deferrable bindings. Reads the
+   * activation-independent deferrable set, so a direct `tool_search`
+   * activation made while the scope presented natively leaves this section unchanged.
    * @param toolStep - model step that declares this registry's entry.
    * @returns the SDK section text.
    * @throws ToolContextUnavailableError when no TypeScript runtime is available.
    */
   renderSdk(toolStep: ToolStep): string {
     const runtime = this.options.runtime ?? requirePtcRuntime(this.ctx)
-    return renderToolsSdk(this.bindings(toolStep.agent, toolStep).map(definition => ({
-      ...projectToolSchema(definition, false),
-      output: definition.output.schema,
-    })), runtime.programFormat)
+    const bindings = this.bindings(toolStep.agent, toolStep)
+    const { deferrable } = this.ctx.tools.deferralOf(toolStep.agent, bindings)
+    const declared = bindings.filter(definition => !deferrable.has(definition.name))
+    const deferred = bindings.filter(definition => deferrable.has(definition.name))
+    return renderToolsSdk(sdkSchemas(declared), runtime.programFormat, deferred)
+  }
+
+  /**
+   * Render declarations as the TypeScript fragment a program reads from `tool_search`
+   * or a deferred tool's argument error. Only a running program reads it, so its
+   * runtime already passed the TypeScript check.
+   * @param tools - the tools to declare.
+   * @returns the fenced fragment that merges into the SDK's tool maps.
+   */
+  programDeclarations(tools: readonly ToolDefinition[]): string {
+    return renderToolDeclarations(sdkSchemas(tools))
   }
 
   /**

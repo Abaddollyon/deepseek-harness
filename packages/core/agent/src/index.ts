@@ -67,10 +67,11 @@ export interface CreateAgentOptions {
   /** The live agent/session identity. */
   readonly sessionId: SessionId
   /**
-   * Session creation metadata: validated absolute `cwd`, the `parentSession`
-   * creator or side source, the `isSeeded` fork marker, the coarse `origin`
-   * classification, and the `delegationDepth` recursion budget. Mirrors the
-   * `cwd`/`parentSession`/`isSeeded`/`origin`/`delegationDepth` fields of
+   * Session creation metadata: validated absolute `cwd`, `additionalPaths`
+   * beside it, the `parentSession` creator or side source, the `isSeeded` fork
+   * marker, the coarse `origin` classification, and the `delegationDepth`
+   * recursion budget. Mirrors the
+   * `cwd`/`additionalPaths`/`parentSession`/`isSeeded`/`origin`/`delegationDepth` fields of
    * {@link CreateSessionOptions.meta} in dsh-session (the internal-only
    * `createdAt`, used when reconstructing a persisted session, is deliberately
    * excluded — a factory caller never sets it). This is durable session data,
@@ -79,6 +80,7 @@ export interface CreateAgentOptions {
    */
   readonly meta?: {
     readonly cwd?: string
+    readonly additionalPaths?: readonly string[]
     readonly parentSession?: SessionId
     readonly isSeeded?: boolean
     readonly origin?: SessionOrigin

@@ -180,16 +180,16 @@ describe('dsh-tool-subagent', () => {
 
   it('replaces the generic delegation lead with a configured description and keeps the behavior sentences', async () => {
     const generic = await setup({ provider: 'mock' })
-    const genericDescription = generic.tools.schemas().find(schema => schema.name === 'subagent')?.description ?? ''
+    const genericDescription = generic.tools.getAll().find(schema => schema.name === 'subagent')?.description ?? ''
     expect(genericDescription).toMatch(/^Delegate a self-contained task to a subagent /u)
     const behavior = genericDescription.slice(genericDescription.indexOf(' This tool starts'))
     expect(behavior).toMatch(/^ This tool starts an independently managed subagent and immediately returns its name\./u)
 
     const ctx = await setup({ provider: 'mock', toolName: 'subagent_scout', description: 'Scout: fast read-only research in a fresh context' })
-    expect(ctx.tools.schemas().find(schema => schema.name === 'subagent_scout')?.description)
+    expect(ctx.tools.getAll().find(schema => schema.name === 'subagent_scout')?.description)
       .toBe(`Scout: fast read-only research in a fresh context.${behavior}`)
     const punctuated = await setup({ provider: 'mock', description: '  Review the diff!  ' })
-    expect(punctuated.tools.schemas().find(schema => schema.name === 'subagent')?.description)
+    expect(punctuated.tools.getAll().find(schema => schema.name === 'subagent')?.description)
       .toBe(`Review the diff!${behavior}`)
   })
 

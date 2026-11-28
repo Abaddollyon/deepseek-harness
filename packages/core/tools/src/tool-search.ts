@@ -14,13 +14,13 @@ import type { ToolDefinition, ToolRunContext } from './contracts.ts'
 export interface ToolSearchOptions {
   /**
    * The tools the calling scope defers for this call's step.
-   * @param exec - the `tool_search` call: its agent and step admission.
+   * @param exec - the `tool_search` call: its agent and model step.
    * @returns every deferred visible tool, activated or not.
    */
   deferredTools(exec: ToolRunContext): readonly ToolDefinition[]
   /**
    * Render the found tools' declarations for the caller: a program reads its
-   * executor's SDK format, a direct call JSON schemas.
+   * registry's SDK format, a direct call JSON schemas.
    * @param tools - the found tools.
    * @param exec - the `tool_search` call.
    * @returns the declaration text.

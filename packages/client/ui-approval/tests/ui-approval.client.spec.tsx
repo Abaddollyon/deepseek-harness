@@ -423,7 +423,7 @@ describe('ApprovalPanel', () => {
     render(<ApprovalCard {...{
       requestKey: 'app-approval', title: 'Control this app?', canAnswer: () => true,
       onAllow: async () => {}, onReject: async () => {}, renderSlot,
-      t: (key: string) => ({ waiting: 'Waiting' })[key] ?? key,
+      t: (key: string) => ({ waiting: 'Waiting' })[key] ?? key, useDocumentPortal: () => Portal,
     } as FactoryComponentPropsOf<'conversation.approval.card'>} />)
     expect(screen.getByText('Waiting')).toBeTruthy()
     expect(renderSlot).not.toHaveBeenCalledWith('conversation.approval.lead', expect.anything(), expect.anything())

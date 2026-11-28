@@ -215,6 +215,26 @@ interface ToolRestriction {
 }
 ```
 
+## `ToolDeferPolicy` — tools listed by name only
+
+`ToolDeferPolicy` keeps tool declarations out of a scope's prompt while the tools stay registered and callable. The deployment default is the `defer` field of the `dsh-tools` row; `ToolsService.deferAs()` shadows it for one scope chain, and the nearest declaration wins. While a scope defers a visible tool, `ToolsService` appends the reserved `tool_search` lookup to that scope's registrations. Under a root that provides `deferredIndex()` (`NativeToolRegistry`), `ctx.tools` omits unactivated deferred tools from model-facing tool schemas and publishes the `tools:deferred` index section; a direct `tool_search` call activates the found tools for that agent so the next request header declares them, and on `agent/created` the registry restores an agent's activations from its last logged request header. Under `PtcToolRegistry`, `tool_search` is a program binding and deferred tools appear in the SDK's `More tools` section.
+
+```ts type-equiv
+/**
+ * Which visible tools a scope defers. A tool is deferred when its definition
+ * sets `deferLoading` or its name matches `include`, and its name matches no
+ * `exclude` pattern. Patterns match whole tool names; `*` matches any run of
+ * characters, including none. An on-demand MCP server's loader
+ * (`mcp__<server>__load_tools`) is never deferred, whatever the patterns say.
+ */
+interface ToolDeferPolicy {
+  /** Name patterns of tools listed by name only. */
+  readonly include?: readonly string[]
+  /** Name patterns kept fully declared even when `include` or `deferLoading` defers them. */
+  readonly exclude?: readonly string[]
+}
+```
+
 ## Tool registries, roots, and model steps
 
 A `ToolRegistry` is a set of directly callable entries. Including a registry reads its entries at every query, so the source keeps ownership of its definitions. A registry owns no batch execution; `ctx.tools.execute()` runs every batch.
@@ -259,6 +279,35 @@ interface ToolRegistry {
    * @throws ToolCompositionError when an inclusion cycles, or, for `ctx.tools`, when a name has several definitions.
    */
   getAll(scope?: ScopeKey): readonly ToolDefinition[]
+  /**
+   * Render the name-only index of a scope's deferrable tools as the registry's
+   * `tools:deferred` section. Presence also tells `ctx.tools` to omit
+   * unactivated deferred tools from model-facing tool schemas until a direct
+   * `tool_search` call activates them. Absent renders no such section and
+   * declares every entry `getAll()` returns (a PTC root lists deferred tools
+   * in its own SDK section, and a custom root without deferral declares every tool).
+   * @param tools - the scope's deferrable tools, activated or not.
+   * @returns the section text.
+   */
+  deferredIndex?(tools: readonly ToolDefinition[]): string
+  /**
+   * Render declarations in the format a program running under this registry
+   * reads: `tool_search` called from a program, and the argument error of a
+   * deferred tool a program called. Absent, or for a direct call, `ctx.tools`
+   * renders JSON schemas.
+   * @param tools - the tools to declare.
+   * @returns the declaration text.
+   */
+  programDeclarations?(tools: readonly ToolDefinition[]): string
+  /**
+   * List the bindings a program running under this registry calls for one
+   * scope or model step, so `tool_search` inside a program searches the same
+   * step-pinned bindings the program runs against.
+   * @param scope - viewing scope without a model step.
+   * @param toolStep - model step whose Agent views the bindings.
+   * @returns binding definitions.
+   */
+  bindings?(scope?: ScopeKey, toolStep?: ToolStep): readonly ToolDefinition[]
 }
 ```
 

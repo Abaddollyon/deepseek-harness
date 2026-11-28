@@ -769,10 +769,22 @@ export class SubagentManager {
   private async selectWhileMaintained(
     activation: Activation, selection: ModelSelection, root: Agent, authority: SubagentInterruptAuthority,
   ): Promise<void> {
+    const { agent } = requireLocalActivation(activation).handle
     let closed: Promise<void> | undefined
-    const close = (): Promise<void> => closed ??= this.close(activation, () => this.finishDisposal(activation, false))
+    const close = (): Promise<void> => closed ??= this.close(activation, async () => {
+      // Lifecycle disposal keeps pending input for normal Agents; a maintenance
+      // restoration starts with an empty inbox and must discard any stray input
+      // that reached it before releasing.
+      let cancelError: unknown
+      try {
+        agent.cancel({ kind: 'disposed' })
+      } catch (error: unknown) {
+        cancelError = error
+      }
+      await this.finishDisposal(activation, false)
+      if (cancelError !== undefined) throw cancelError
+    })
     try {
-      const { agent } = requireLocalActivation(activation).handle
       let maintained: Promise<void>
       try {
         maintained = agent.runMaintenance(async () => {

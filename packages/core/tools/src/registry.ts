@@ -46,6 +46,35 @@ export interface ToolRegistry {
    * @throws ToolCompositionError when an inclusion cycles, or, for `ctx.tools`, when a name has several definitions.
    */
   getAll(scope?: ScopeKey): readonly ToolDefinition[]
+  /**
+   * Render the name-only index of a scope's deferrable tools as the registry's
+   * `tools:deferred` section. Presence also tells `ctx.tools` to omit
+   * unactivated deferred tools from model-facing tool schemas until a direct
+   * `tool_search` call activates them. Absent renders no such section and
+   * declares every entry `getAll()` returns (a PTC root lists deferred tools
+   * in its own SDK section, and a custom root without deferral declares every tool).
+   * @param tools - the scope's deferrable tools, activated or not.
+   * @returns the section text.
+   */
+  deferredIndex?(tools: readonly ToolDefinition[]): string
+  /**
+   * Render declarations in the format a program running under this registry
+   * reads: `tool_search` called from a program, and the argument error of a
+   * deferred tool a program called. Absent, or for a direct call, `ctx.tools`
+   * renders JSON schemas.
+   * @param tools - the tools to declare.
+   * @returns the declaration text.
+   */
+  programDeclarations?(tools: readonly ToolDefinition[]): string
+  /**
+   * List the bindings a program running under this registry calls for one
+   * scope or model step, so `tool_search` inside a program searches the same
+   * step-pinned bindings the program runs against.
+   * @param scope - viewing scope without a model step.
+   * @param toolStep - model step whose Agent views the bindings.
+   * @returns binding definitions.
+   */
+  bindings?(scope?: ScopeKey, toolStep?: ToolStep): readonly ToolDefinition[]
 }
 
 /** Raw model calls, with optional Agent ownership and model-step logging. */

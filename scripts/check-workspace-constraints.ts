@@ -242,8 +242,9 @@ const packageFileExtras: Readonly<Record<string, readonly string[]>> = {
   // The SQLite Session provider path-loads its compactor and reads packaged SQL at run time.
   '@deepseek-ai/dsh-session-persistence-sqlite': ['lib/worker.cjs', 'resources/sql/**/*.sql'],
   // The Web Host mounts the default-off settings owner independently of the
-  // delegation-tool instances.
-  '@deepseek-ai/dsh-tool-subagent': ['lib/model-selection-settings.js'],
+  // delegation-tool instances; the `./route-selection` export ships the child
+  // route rules other route-aware tools reuse.
+  '@deepseek-ai/dsh-tool-subagent': ['lib/model-selection-settings.js', 'lib/route-selection.js'],
   // A provider row is a separate Loader entry of the adapter package.
   '@deepseek-ai/dsh-llm-pi-ai': ['lib/provider-row.js'],
   // A server row is a separate Loader entry of the manager package.

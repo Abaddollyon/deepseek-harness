@@ -66,7 +66,7 @@ The registry's entries are its registrations plus the entries of the registries 
 
 #### What the model sees
 
-Each visible tool’s `name`, `description`, and JSON Schema parameters; no additional prompt section.
+Each visible tool’s `name`, `description`, and JSON Schema parameters; no registry-owned prompt section. A tool the scope defers is absent until a direct `tool_search` call activates it, and the registry's `tools:deferred` section lists it by name ([deferred tool declarations](../tools/README.md#defer-tool-declarations)).
 
 #### Token effect
 

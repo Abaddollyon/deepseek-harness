@@ -304,7 +304,7 @@ export class PtcWorkflowRun implements WorkflowRun {
     if (provider === undefined || model === undefined) {
       throw new Error('cannot select a child LLM route without an effective provider and model')
     }
-    assertAllowedModelSelection({ routes }, parentOptions, { provider, model }, false)
+    assertAllowedModelSelection({ routes }, parentOptions, { provider, model })
   }
 
   private async startChild(request: ChildStartRequest): Promise<PtcJsonValue> {

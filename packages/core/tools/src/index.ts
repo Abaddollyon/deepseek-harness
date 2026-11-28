@@ -4,18 +4,23 @@ import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { AnonymousEntries, NamedEntries, ScopedLayers, scopeOf, scopeChainOf } from '@deepseek-ai/dsh-scope'
 import type { ScopeKey, ScopeLayer } from '@deepseek-ai/dsh-scope'
-import type { AssembleContext } from '@deepseek-ai/dsh-system-prompt'
+import type { AssembleContext, PromptSection } from '@deepseek-ai/dsh-system-prompt'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { ToolSchema } from '@deepseek-ai/dsh-llm'
 import { ToolRegistryUnavailableError } from './registry.ts'
 import type { ToolRegistry, ToolBatchInput, ToolBatchResult } from './registry.ts'
 import './events.ts'
-import { projectToolSchema } from './schema.ts'
+import { projectToolSchema, ToolArgsError } from './schema.ts'
 import { RUN_CODE_NAME, ToolCompositionError, ToolNotFoundError } from './contracts.ts'
-import type { ToolDefinition, ToolGuidance, ToolRestriction, ToolExecution, ToolGuard, ToolGuardDenial } from './contracts.ts'
+import type { ToolDefinition, ToolGuidance, ToolRestriction, ToolExecution, ToolGuard, ToolGuardDenial, ToolRunContext } from './contracts.ts'
 import { assertToolDefinition, collectToolCandidates, findToolCandidate, listToolCandidates, mergeToolCandidate, resolveToolCandidate, resolveToolList } from './entries.ts'
 import type { ToolCandidate, ToolSource } from './entries.ts'
 import type { ToolStep } from './step.ts'
 import { ToolExecutionPipeline } from './pipeline.ts'
 import { executeToolBatch } from './batch.ts'
+import { compileToolDeferPolicy, TOOL_SEARCH_NAME } from './defer.ts'
+import type { CompiledToolDeferPolicy, ToolDeferConfig, ToolDeferPolicy, ToolDeferral } from './defer.ts'
+import { createToolSearchTool } from './tool-search.ts'
 
 declare module '@deepseek-ai/dsh-system-prompt' {
   interface AssembleContext {
@@ -37,6 +42,37 @@ declare module '@deepseek-ai/cordis' {
   }
 }
 
+/**
+ * The tool names a Session's last logged request header declared. Reads
+ * defensively: a Session before its first request, or a stand-in without
+ * request-header history, seeds no activations.
+ * @param session - the created or resumed agent's Session, as far as it exists.
+ * @returns the declared names, empty when there is no logged header.
+ */
+function loggedToolNames(session: Partial<Pick<Agent['session'], 'requestHeader'>> | undefined): string[] {
+  if (typeof session?.requestHeader !== 'function') return []
+  return session.requestHeader()?.tools?.map(tool => tool.name) ?? []
+}
+
+/** The policy in force without any declaration: only tools that set `deferLoading` are deferred. */
+const DEFER_LOADING_ONLY = compileToolDeferPolicy({})
+
+/** Registry configuration. */
+export interface ToolsConfig {
+  /** Removed. Mount a native or PTC root tool registry instead. */
+  mode?: never
+  /** Moved to the PTC tool registry configuration. */
+  maxParallelSubCalls?: never
+  /**
+   * Tools listed by name only for scopes that declare no policy of their own
+   * ({@link ToolsService.deferAs} shadows it per scope). A deferred tool stays
+   * callable; its full declaration is fetched with `tool_search`. Tools that
+   * set `deferLoading` are deferred unless `exclude` names them. Default: no
+   * patterns.
+   */
+  defer?: ToolDeferConfig | undefined
+}
+
 /** One restriction compiled at registration for repeated lookup. */
 interface CompiledToolRestriction {
   readonly allow?: ReadonlySet<string>
@@ -56,6 +92,8 @@ class ToolLayer implements ScopeLayer {
   readonly tools: NamedEntries<ToolDefinition>
   readonly includes = new AnonymousEntries<ToolSource>()
   readonly restrictions = new AnonymousEntries<CompiledToolRestriction>()
+  /** Defer policy this scope declared for itself; the nearest declaration on a scope chain wins. */
+  defer: CompiledToolDeferPolicy | undefined
 
   constructor(scope: ScopeKey | undefined) {
     this.tools = new NamedEntries(name => new Error(scope === undefined
@@ -65,7 +103,7 @@ class ToolLayer implements ScopeLayer {
 
   /** Whether every contribution table in this layer is empty. */
   isEmpty(): boolean {
-    return this.tools.isEmpty() && this.includes.isEmpty() && this.restrictions.isEmpty()
+    return this.tools.isEmpty() && this.includes.isEmpty() && this.restrictions.isEmpty() && this.defer === undefined
   }
 
   /** Whether every compiled restriction in this layer admits an inherited tool name. */
@@ -115,6 +153,11 @@ export class ToolsService extends Service implements ToolRegistry {
   static Config = z.object({
     mode: z.never().description('Removed. Mount a native or PTC root tool registry instead.'),
     maxParallelSubCalls: z.never().description('Moved to the PTC tool registry configuration.'),
+    // Absent stays absent: an empty policy would shadow the deployment default.
+    defer: z.union([z.const(undefined), z.object({
+      include: z.array(z.string().min(1)),
+      exclude: z.array(z.string().min(1)),
+    })]).description('Tools listed by name only for scopes without a defer policy of their own; `tool_search` returns their declarations.'),
   })
 
   /** Emit `tools/change` from this service's own context, which outlives a caller that unloads. */
@@ -132,23 +175,103 @@ export class ToolsService extends Service implements ToolRegistry {
   private readonly includedRoots = new WeakSet<ToolRegistry>()
   /** Registered tools with guidance by section name; their registrations render the shared section. */
   private readonly guidanceTools = new Map<string, ToolDefinition[]>()
+  /** The registry's own context, which owns registry-lifetime prompt sections. */
+  private readonly registryCtx: Context
+  /** Defer policy for scopes that declare none; {@link deferAs} shadows it per scope. */
+  private readonly defaultDefer: CompiledToolDeferPolicy
+  /** Whether the global deferred-index section is registered. */
+  private deferredIndexRegistered = false
+  /**
+   * Deferred tools each agent activated through a direct `tool_search` call,
+   * seeded on resume from the tools its last logged request header declared.
+   */
+  private readonly activations = new WeakMap<ScopeKey, Set<string>>()
+  /** Reserved declaration lookup, built on first need. */
+  private toolSearch: ToolDefinition | undefined
   /** The registrations each scope sees, which every selected root includes. */
   private readonly registrations: ToolSource = {
     get: (name, scope) => this.registered(name, scope),
-    getAll: scope => listToolCandidates(this.visible(scope)),
+    getAll: scope => this.withToolSearch(scope, listToolCandidates(this.visible(scope))),
   }
 
-  constructor(ctx: Context) {
+  constructor(ctx: Context, config: ToolsConfig = {}) {
     super(ctx, 'tools')
+    this.registryCtx = ctx
+    this.defaultDefer = config.defer === undefined ? DEFER_LOADING_ONLY : compileToolDeferPolicy(config.defer)
     ctx.systemPrompt.tools(({ scope, toolStep }) => {
-      const declared = toolStep !== undefined && toolStep.agent === scope
-        ? toolStep.declarations
-        : this.getAll(scope)
+      let root: ToolRegistry | undefined
+      let entries: readonly ToolDefinition[]
+      if (toolStep !== undefined && toolStep.agent === scope) {
+        root = this.findRoot(scope)
+        entries = toolStep.declarations
+      } else {
+        const selected = this.selectRoot(scope)
+        root = selected
+        entries = this.callRoot(() => resolveToolList(selected.getAll(scope)))
+      }
+      // A root with `deferredIndex` hides unactivated deferred tools until `tool_search` activates them.
+      const deferred = root?.deferredIndex !== undefined ? this.deferralOf(scope, entries).deferred : undefined
+      const declared = deferred === undefined || deferred.size === 0
+        ? entries
+        : entries.filter(definition => !deferred.has(definition.name))
       return {
         schemas: declared.map(definition => projectToolSchema(definition, false)),
-        knownNames: [...new Set([...declared.map(definition => definition.name), ...this.names(scope).known])],
+        knownNames: [...new Set([...entries.map(definition => definition.name), ...this.names(scope).known])],
       }
     })
+    // A resumed agent keeps the deferred tools its model was last offered:
+    // the logged request header is the record of that declaration list.
+    ctx.on('agent/created', ({ agent }) => {
+      const names = loggedToolNames(agent.session)
+      if (names.length > 0) this.activations.set(agent, new Set(names))
+      return undefined
+    })
+    // The deferred index exists only where something can be deferred: here
+    // for a deployment policy, per scope in deferAs(), and on the first
+    // deferLoading tool otherwise (see requireDeferredIndex).
+    if (config.defer !== undefined) this.requireDeferredIndex()
+  }
+
+  /**
+   * Register the global deferred-index section once, owned by the registry
+   * itself so it lives as long as the registry rather than the first registrant.
+   */
+  private requireDeferredIndex(): void {
+    if (this.deferredIndexRegistered) return
+    this.deferredIndexRegistered = true
+    this.registryCtx.systemPrompt.section(this.deferredIndexSection())
+  }
+
+  /**
+   * The name-only index of the viewing scope's deferred tools, rendered by
+   * the selected root's {@link ToolRegistry.deferredIndex}; a root without one
+   * renders it empty. It lists every deferrable tool, activated or not, so a
+   * `tool_search` activation leaves the prompt unchanged.
+   * @returns the section registration.
+   */
+  private deferredIndexSection(): PromptSection {
+    return {
+      name: 'tools:deferred',
+      order: this.registryCtx.systemPrompt.getSectionOrder('TOOLS_SDK'),
+      interpolate: false,
+      text: ({ scope, toolStep }) => {
+        let root: ToolRegistry | undefined
+        let definitions: readonly ToolDefinition[]
+        if (toolStep !== undefined && toolStep.agent === scope) {
+          root = this.findRoot(scope)
+          definitions = toolStep.declarations
+        } else {
+          const selected = this.selectRoot(scope)
+          root = selected
+          definitions = this.callRoot(() => resolveToolList(selected.getAll(scope)))
+        }
+        if (root?.deferredIndex === undefined) return ''
+        const { deferrable } = this.deferralOf(scope, definitions)
+        return deferrable.size === 0
+          ? ''
+          : root.deferredIndex(definitions.filter(definition => deferrable.has(definition.name)))
+      },
+    }
   }
 
   /**
@@ -170,6 +293,7 @@ export class ToolsService extends Service implements ToolRegistry {
       // A different definition already offered here makes the name ambiguous, which resolving reports.
       if (offered !== undefined) resolveToolCandidate(tool.name, mergeToolCandidate(offered, tool))
     })
+    if (tool.deferLoading === true) this.requireDeferredIndex()
     const guidance = tool.guidance
     if (guidance === undefined) {
       return this.layers.effect(this.ctx, layer => layer.tools.insert(tool.name, tool), { label: 'tools.register()' })
@@ -220,14 +344,177 @@ export class ToolsService extends Service implements ToolRegistry {
    * when the source itself offers several definitions under one of them, or when the source includes this service.
    */
   include(registry: Pick<ToolRegistry, 'get' | 'getAll'>): () => void {
-    this.read(() => {
+    const hasDeferLoading = this.read(() => {
       const layer = this.ownLayer()
       const sources = [...layer?.includes.values() ?? [], registry]
-      for (const name of new Set(registry.getAll().map(definition => definition.name))) {
+      const offered = registry.getAll()
+      for (const name of new Set(offered.map(definition => definition.name))) {
         resolveToolCandidate(name, findToolCandidate(layer?.tools.get(name), sources, name, undefined))
       }
+      return offered.some(definition => definition.deferLoading === true)
     })
+    if (hasDeferLoading) this.requireDeferredIndex()
     return this.layers.effect(this.ctx, layer => layer.includes.append(registry), { label: 'tools.include()' })
+  }
+
+  /**
+   * List the calling scope's tools named by `policy` by name only instead of
+   * applying the deployment default policy. Nearest scope on the chain wins,
+   * so a preset's standing declaration covers every agent joined under it.
+   * Scoped only, and one declaration per scope.
+   * @param policy - include and exclude name patterns.
+   * @returns the exact disposer that restores the deployment default.
+   * @throws when called on an unscoped context, a pattern is empty, or the scope already declared a policy.
+   */
+  deferAs(policy: ToolDeferPolicy): () => void {
+    if (scopeOf(this.ctx) === undefined) {
+      throw new Error('tools.deferAs() requires a scoped context (agent.ctx): a context-global policy is the `defer` config field on the tools row')
+    }
+    const compiled = compileToolDeferPolicy(policy)
+    const ctx = this.ctx
+    // oxlint-disable-next-line typescript/no-misused-promises -- synchronous composite teardown; preserve the Cordis disposer identity
+    return ctx.effect(function* (this: ToolsService) {
+      yield this.layers.effect(
+        ctx,
+        (layer) => {
+          if (layer.defer !== undefined) {
+            throw new Error('tools.deferAs() is already declared for this scope; one composition selects one defer policy')
+          }
+          layer.defer = compiled
+          return () => { layer.defer = undefined }
+        },
+        { label: 'tools.deferAs()' },
+      )
+      // Per scope: a scoped section reaches exactly the agents under it.
+      yield ctx.systemPrompt.section(this.deferredIndexSection())
+    }.bind(this), 'tools.deferAs()')
+  }
+
+  /**
+   * The defer policy one scope's agent sees: the nearest declaration on its
+   * scope chain, else the deployment default.
+   * @param scope - the calling agent, or undefined for the unscoped view.
+   * @returns the compiled policy.
+   */
+  private deferFor(scope?: ScopeKey): CompiledToolDeferPolicy {
+    const layers = this.layers.chainLayers(scope)
+    for (let index = layers.length - 1; index >= 0; index -= 1) {
+      const defer = layers[index]?.defer
+      if (defer !== undefined) return defer
+    }
+    return this.defaultDefer
+  }
+
+  /**
+   * Sort one scope's capability definitions into declared and listed by name
+   * only. `tool_search` and `run_code` are never deferred.
+   * @param scope - the viewing agent, or undefined for the unscoped view.
+   * @param definitions - the scope's visible definitions for one step.
+   * @returns the deferrable names and those the agent has not activated.
+   */
+  deferralOf(scope: ScopeKey | undefined, definitions: readonly ToolDefinition[]): ToolDeferral {
+    const policy = this.deferFor(scope)
+    const activated = scope === undefined ? undefined : this.activations.get(scope)
+    const deferrable = new Set<string>()
+    const deferred = new Set<string>()
+    for (const definition of definitions) {
+      if (definition.name === TOOL_SEARCH_NAME || definition.name === RUN_CODE_NAME
+        || !policy.defers(definition.name, definition.deferLoading === true)) continue
+      deferrable.add(definition.name)
+      if (activated?.has(definition.name) !== true) deferred.add(definition.name)
+    }
+    return { deferrable, deferred }
+  }
+
+  /** Whether any definition in the set is deferred by the scope's policy. */
+  private hasDeferrable(scope: ScopeKey | undefined, definitions: readonly ToolDefinition[]): boolean {
+    const policy = this.deferFor(scope)
+    return definitions.some(definition => definition.name !== TOOL_SEARCH_NAME
+      && definition.name !== RUN_CODE_NAME
+      && policy.defers(definition.name, definition.deferLoading === true))
+  }
+
+  /**
+   * Append the reserved lookup to registered definitions exactly while one of
+   * them is deferred for the scope.
+   * @param scope - the viewing agent, or undefined for the unscoped view.
+   * @param registered - the scope's registered definitions.
+   * @returns the definitions, with `tool_search` last when something is deferred.
+   */
+  private withToolSearch(scope: ScopeKey | undefined, registered: ToolDefinition[]): readonly ToolDefinition[] {
+    return this.hasDeferrable(scope, registered) ? [...registered, this.requireToolSearch()] : registered
+  }
+
+  /**
+   * The scope's deferrable definitions for one call, activated or not.
+   * Program calls read the selected root's step-pinned bindings when available.
+   * @param exec - the call's agent, model step, and parent token.
+   * @returns the deferrable definitions in registry order.
+   */
+  private deferrableDefinitions(exec: Pick<ToolExecution, 'agent' | 'toolStep' | 'parent'>): ToolDefinition[] {
+    const scope = exec.agent
+    const root = this.findRoot(scope)
+    let definitions: readonly ToolDefinition[]
+    if (exec.parent !== undefined) {
+      const bound = root === undefined ? undefined : this.callRoot(() => root.bindings?.(scope, exec.toolStep))
+      definitions = bound ?? resolveToolList(listToolCandidates(this.visible(scope)))
+    } else if (exec.toolStep !== undefined && exec.toolStep.agent === scope) {
+      definitions = exec.toolStep.declarations
+    } else if (root !== undefined) {
+      definitions = this.callRoot(() => resolveToolList(root.getAll(scope)))
+    } else {
+      definitions = resolveToolList(listToolCandidates(this.visible(scope)))
+    }
+    const { deferrable } = this.deferralOf(scope, definitions)
+    return definitions.filter(definition => deferrable.has(definition.name))
+  }
+
+  /**
+   * Render declarations in the selected root's program format for a call
+   * made inside a program.
+   * @param tools - the tools to declare.
+   * @param exec - the call that needs them.
+   * @returns the declaration text, or undefined for a direct call or a root without a program format.
+   */
+  private renderProgramDeclarations(tools: readonly ToolDefinition[], exec: ToolExecution): string | undefined {
+    // An unloaded root still settles accepted calls; their declarations fall back to JSON.
+    return exec.parent === undefined ? undefined : this.findRoot(exec.agent)?.programDeclarations?.(tools)
+  }
+
+  /**
+   * The reserved `tool_search` lookup, built on first need. Like `run_code`
+   * it stays outside the filterable layers; the registry appends it per scope.
+   * @returns the shared lookup definition.
+   */
+  private requireToolSearch(): ToolDefinition {
+    this.toolSearch ??= createToolSearchTool({
+      deferredTools: (exec: ToolRunContext) => this.deferrableDefinitions(exec),
+      renderDeclarations: (tools, exec) => this.renderProgramDeclarations(tools, exec)
+        ?? JSON.stringify(tools.map(jsonDeclaration), null, 2),
+      activate: (scope, names) => {
+        const activated = this.activations.get(scope) ?? new Set<string>()
+        for (const name of names) activated.add(name)
+        this.activations.set(scope, activated)
+      },
+    })
+    return this.toolSearch
+  }
+
+  /**
+   * Attach a deferred tool's declaration to its argument error, because the
+   * model calling it may never have read that declaration. A call inside a
+   * program gets its registry's SDK format, a direct call the JSON schema.
+   * @param error - the tool's argument validation failure.
+   * @param exec - the failed call.
+   * @returns the error, extended when the tool is deferred for the caller.
+   */
+  explainArgsError(error: ToolArgsError, exec: ToolExecution): ToolArgsError {
+    const definition = this.deferrableDefinitions(exec).find(candidate => candidate.name === exec.name)
+    if (definition === undefined) return error
+    const extended = new ToolArgsError(error.violations)
+    const declaration = this.renderProgramDeclarations([definition], exec) ?? JSON.stringify(jsonDeclaration(definition), null, 2)
+    extended.message = `${error.message}\nDeclaration of ${exec.name}:\n${declaration}`
+    return extended
   }
 
   /**
@@ -343,7 +630,7 @@ export class ToolsService extends Service implements ToolRegistry {
    * @throws ToolCompositionError when the deciding scope offers several definitions.
    */
   private registered(name: string, scope: ScopeKey | undefined): ToolDefinition | undefined {
-    return resolveToolCandidate(name, this.read(() => {
+    const found = resolveToolCandidate(name, this.read(() => {
       const layers = this.layers.chainLayers(scope)
       const own = this.layers.peek(scope)
       const owned = own?.candidate(name, scope)
@@ -356,6 +643,8 @@ export class ToolsService extends Service implements ToolRegistry {
       }
       return this.layers.global.candidate(name, scope)
     }))
+    if (found !== undefined || name !== TOOL_SEARCH_NAME) return found
+    return this.hasDeferrable(scope, listToolCandidates(this.visible(scope))) ? this.requireToolSearch() : undefined
   }
 
   /**
@@ -477,10 +766,19 @@ export class ToolsService extends Service implements ToolRegistry {
    * @returns the selected root; throws when it is missing or unloaded.
    */
   private selectRoot(scope?: ScopeKey): ToolRegistry {
-    const record = [...scopeChainOf(scope), this.unscoped].map(key => this.roots.get(key)).find(found => found !== undefined)
-    const registry = record?.registry
+    const registry = this.findRoot(scope)
     if (registry === undefined) throw new ToolRegistryUnavailableError()
     return registry
+  }
+
+  /**
+   * Resolve the nearest root selected along the scope chain without failing.
+   * @param scope - Agent or preset scope; omitted reads only the unscoped selection.
+   * @returns the selected root, or undefined when it is missing or unloaded.
+   */
+  private findRoot(scope?: ScopeKey): ToolRegistry | undefined {
+    const record = [...scopeChainOf(scope), this.unscoped].map(key => this.roots.get(key)).find(found => found !== undefined)
+    return record?.registry
   }
 
   /**
@@ -550,6 +848,11 @@ export class ToolsService extends Service implements ToolRegistry {
   }
 }
 
+/** The JSON declaration a direct call reads: the model-facing schema fields. */
+function jsonDeclaration({ name, description, parameters }: ToolDefinition): Pick<ToolSchema, 'name' | 'description' | 'parameters'> {
+  return { name, description, parameters }
+}
+
 export default ToolsService
 
 /** The failure of a read that re-enters `ctx.tools` through an included registry. */
@@ -557,6 +860,7 @@ function inclusionCycle(): ToolCompositionError {
   return new ToolCompositionError('tool registry inclusion cycle reaches ctx.tools')
 }
 
+export type { DeferredToolEntry, ToolDeferConfig, ToolDeferPolicy, ToolDeferral } from './defer.ts'
 export * from './contracts.ts'
 export * from './registry.ts'
 export * from './schema.ts'

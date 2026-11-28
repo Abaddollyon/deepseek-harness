@@ -1,7 +1,7 @@
 /** Caller-wrapped connection transports keep the plugin's lifecycle and tool behavior. */
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { executeToolFixture } from '@deepseek-ai/dsh-tool-testkit'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -18,7 +18,7 @@ import type { ToolCallId } from '@deepseek-ai/dsh-llm'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import * as McpClient from '@deepseek-ai/dsh-mcp-client'
-import { withTransportWrapper } from '@deepseek-ai/dsh-mcp-client/transport-wrapper'
+import { mountWithTransportWrapper, withTransportWrapper } from '@deepseek-ai/dsh-mcp-client/transport-wrapper'
 import type { Transport } from '@deepseek-ai/dsh-mcp-client'
 
 const fixture = fileURLToPath(new URL('./fixtures/negotiation-lifecycle.mjs', import.meta.url))
@@ -29,7 +29,7 @@ async function registry(): Promise<Context> {
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
-  await ctx.plugin(NativeToolExecutor)
+  await ctx.plugin(NativeToolRegistry)
   return ctx
 }
 
@@ -71,12 +71,18 @@ it('registers and calls tools through a wrapper transport that replaces the conf
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
   const serving = serveStdio(() => server, { transport: serverTransport })
   onTestFinished(() => serving.close())
-  await ctx.plugin(withTransportWrapper(() => clientTransport), McpClient.Config({
+  const instance = mountWithTransportWrapper(ctx, McpClient.Config({
     transport: 'stdio', serverName: 'memory', command: 'never-started', failOnStartupError: true,
-  }))
-  expect(ctx.tools.schemas().map(schema => schema.name)).toEqual(['mcp__memory__echo'])
+  }), () => clientTransport)
+  const status = await instance.ready
+  expect(ctx.tools.getAll().map(schema => schema.name)).toEqual(['mcp__memory__echo'])
+  const echo = ctx.tools.get('mcp__memory__echo')
+  expect(echo).toBeDefined()
+  expect(status.registers(echo!)).toBe(true)
   const result = await executeToolFixture(ctx, {
     name: 'mcp__memory__echo', arguments: { word: 'wrapped' }, callId: brandString<ToolCallId>('echo'), signal: new AbortController().signal,
   })
   expect(result.content).toEqual([{ type: 'text', text: 'wrapped' }])
+  expect(await instance.dispose()).toEqual({ closeConfirmed: true })
+  expect(status.registers(echo!)).toBe(false)
 })

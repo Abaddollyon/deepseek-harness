@@ -146,6 +146,8 @@ describe('approveEscalation', () => {
       .rejects.toEqual(escalationError('SANDBOX_ESCALATION_INVALID_ARGUMENT'))
     await expect(approveEscalation(req({ requestedMode: 'read-only', effectiveMode: 'unknown-mode' as never }), spy))
       .rejects.toThrow('unsupported sandbox escalation from "unknown-mode" to "read-only"')
+    await expect(approveEscalation(req({ requestedMode: 'constructor' }), spy))
+      .rejects.toEqual(escalationError('SANDBOX_ESCALATION_INVALID_ARGUMENT'))
     expect(seen).toEqual([])
   })
 

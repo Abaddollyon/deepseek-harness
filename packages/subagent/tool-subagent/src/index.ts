@@ -55,6 +55,12 @@ export interface Config extends PresetSelectionConfig {
    */
   toolName?: string
   /**
+   * Model-facing lead of the tool description, replacing the generic
+   * delegation wording, for example a one-line role for an alias instance.
+   * The managed-run and model-selection sentences are still appended.
+   */
+  description?: string
+  /**
    * Expose optional child `provider`, `model`, and `reasoning_effort` fields.
    * Requires provider `agentOptions` support. Each call enforces the current
    * Host setting, or restricts explicit selection to the current parent route.
@@ -86,6 +92,7 @@ export interface Config extends PresetSelectionConfig {
 export const Config: z<Config> = z.object({
   provider: z.string().required(),
   toolName: z.string().default('subagent'),
+  description: z.string().min(1),
   modelSelection: z.boolean().default(false),
   modelDiscovery: z.boolean().default(false),
   // Prevent Schemastery from materializing omitted agentOptions as `{}`.
@@ -144,6 +151,16 @@ function providerWording(inheritsConversation: boolean): { description: string; 
 }
 
 /**
+ * End a description lead with sentence punctuation so the appended
+ * behavior sentences read as separate sentences.
+ * @param lead - the configured or generic description lead.
+ * @returns the lead, with a period added when it ends without one.
+ */
+function leadSentence(lead: string): string {
+  return /[.!?]$/u.test(lead) ? lead : `${lead}.`
+}
+
+/**
  * Install one delegation-tool composition.
  * The owning composition shares its registrations across Agents; child startup resolves the selected preset.
  * @param ctx - Context that owns the registrations.
@@ -162,6 +179,11 @@ export function apply(ctx: Context, config: Config): void {
   // Direct apply() bypasses Schemastery's numeric constraints. A direct-apply
   // omission stays capless (the schema default only runs through the loader).
   if (config.maxDepth !== 'provider-managed') assertSubagentMaxDepth(config.maxDepth)
+  // Direct apply() also bypasses the schema's non-empty description check.
+  const descriptionLead = config.description?.trim()
+  if (descriptionLead?.length === 0) {
+    throw new Error('tool-subagent: `description` is configured but blank — remove the key or write the tool\'s role')
+  }
   const toolName = config.toolName ?? 'subagent'
 
   const modelSelectionEnabled = config.modelSelection === true
@@ -223,7 +245,7 @@ export function apply(ctx: Context, config: Config): void {
         retirement: 'The subagent delegation tools are no longer available. Their instructions no longer apply.',
         text: available => `Start independent delegations with ${available.map(name => `\`${name}\``).join(' or ')} together in one assistant message and continue useful work while they run. The concurrency limit of all the subagents is ${ctx.subagents.maxActiveSubagents}. When only waiting for their results remains, end your turn instead of sleeping or polling; the next result starts a new turn. Collect the subagent results required to complete the task before giving the user a final answer.\n\nBash, formatters, code generators, and scripts can overwrite concurrent edits without conflict detection; coordinate their changes explicitly. The agent integrating the work must review the final diff and run relevant tests.`,
       },
-      description: wording.description
+      description: leadSentence(descriptionLead ?? wording.description)
         + ' This tool starts an independently managed subagent and immediately returns its name. If you are still online when it finishes, the runtime automatically delivers its completion notice. The notice includes the final answer unless the child sent you a message just before finishing.'
         + (subagentProvider.prepareContinuable !== undefined
           ? ' Use `send_message` to steer it while running or continue its conversation after it finishes.'

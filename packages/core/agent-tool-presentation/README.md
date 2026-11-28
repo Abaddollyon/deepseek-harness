@@ -7,11 +7,11 @@ kind: "package-reference"
 
 English | [中文](README.zh.md)
 
-> **Deprecated:** For new configurations, mount `@deepseek-ai/dsh-tool-registry-native` or `@deepseek-ai/dsh-tool-registry-ptc` directly. Existing configurations remain supported. To migrate, replace this selector row with the corresponding root registry row and remove `config.mode`; do not load both in the same scope.
+> **Deprecated for `mode`:** For new configurations, mount `@deepseek-ai/dsh-tool-registry-native` or `@deepseek-ai/dsh-tool-registry-ptc` directly. Existing configurations remain supported. To migrate, replace `config.mode` with the corresponding root registry row and keep this row only for `defer`; do not select a root registry both ways in the same scope. `defer` is not deprecated.
 
 ## Summary
 
-Existing [agent presets](../../preset/agent-preset-registry/README.md) can keep using `dsh-agent-tool-presentation` to select whether models see every native tool schema or only `run_code` with a generated SDK. Each preset can choose independently, so native and PTC agents can share one process without sharing tool catalogs. Selecting `ptc` requires a compatible PTC runtime. The `mode` field is required when this package is present, while omitting the package keeps the deployment default.
+Existing [agent presets](../../preset/agent-preset-registry/README.md) can keep using `dsh-agent-tool-presentation` to select whether models see every native tool schema or only `run_code` with a generated SDK. Each preset can choose independently, so native and PTC agents can share one process without sharing tool catalogs. Selecting `ptc` requires a compatible PTC runtime. A preset can also list tools by name only with `defer`, which the model expands with `tool_search`. A row must set `mode`, `defer`, or both; omitting the package keeps the deployment defaults.
 
 ## Table of Contents
 
@@ -35,13 +35,17 @@ Add this row to an agent preset to fix how every agent joined to that preset see
 - name: '@deepseek-ai/dsh-agent-tool-presentation'
   config:
     mode: ptc
+    defer:
+      include: ['mcp__*', 'cua_driver_native__*']
+      exclude: []
 ```
 
 | Field | Default | Meaning |
 |---|---|---|
-| `mode` | required | `native` — every schema; `ptc` — `run_code` plus generated SDK |
+| `mode` | inherited root registry | `native` — every schema; `ptc` — `run_code` plus generated SDK |
+| `defer` | deployment default | Tools listed by name only: `include` and `exclude` name patterns with `*` wildcards, as on the [`dsh-tools`](../tools/README.md#defer-tool-declarations) row |
 
-The generated [configuration catalog](../../../docs/config-catalog.md#deepseek-aidsh-agent-tool-presentation) is the exhaustive source for every accepted field. `mode` is required rather than defaulted because a preset without this row inherits the deployment default.
+The generated [configuration catalog](../../../docs/config-catalog.md#deepseek-aidsh-agent-tool-presentation) is the exhaustive source for every accepted field. A row with neither field fails at mount, because a preset without this row already inherits the deployment defaults.
 
 ### What PTC mode requires
 
@@ -49,7 +53,7 @@ Selecting `ptc` needs a composed PTC runtime (`ctx.ptcRuntime`) reporting `langu
 
 ### One presentation per agent
 
-One agent declares one presentation. A second declaration in the same composition is refused rather than merged: two answers to "which form does the model see" is a contradiction, not an override.
+One agent declares one presentation and one defer policy. A second declaration of either in the same composition is refused rather than merged: two answers to "which form does the model see" is a contradiction, not an override.
 
 -----
 
@@ -69,11 +73,11 @@ The tool registry cannot move into a preset: its consumers are all host-plane �
 
 | File | Role |
 |---|---|
-| [`src/index.ts`](src/index.ts) | Plugin entry: `mode` config, `apply` mounting the native or PTC root registry plugin in the mounting scope |
+| [`src/index.ts`](src/index.ts) | Plugin entry: `mode` and `defer` config, `apply` wiring `ctx.tools.deferAs` and the selected root registry plugin in the mounting scope |
 
 ### Behavior notes
 
-The selected child plugin installs its root when its required services are available. After installation, unloading the child or its runtime makes the selected root unavailable until a replacement is installed; calls do not fall back to an inherited root.
+`defer` applies immediately. `deferAs` is itself an effect, so the declaration unwinds with this row without a second wrapper owning it. The selected child plugin installs its root when its required services are available. After installation, unloading the child or its runtime makes the selected root unavailable until a replacement is installed; calls do not fall back to an inherited root.
 
 </details>
 
@@ -95,7 +99,7 @@ The package-level contract is enough for most consumers; read these when you nee
 <a id="model-experience"></a>
 ## Model Experience
 
-Indirectly, through the root registry it mounts — the row only chooses between the native and PTC registries and registers no prompt, schema, or result of its own.
+Indirectly, through the root registry it mounts and the defer policy it configures in `dsh-tools` — the row only configures projections `dsh-tools` and its root registries own and registers no prompt, schema, or result of its own.
 
 #### KV Cache effect
 

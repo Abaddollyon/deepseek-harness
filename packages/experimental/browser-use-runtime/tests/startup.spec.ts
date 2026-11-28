@@ -13,7 +13,7 @@ import type { JSONRPCMessage, Transport } from '@deepseek-ai/dsh-mcp-client'
 import { connectionStatusIn } from '@deepseek-ai/dsh-mcp-client/src/status.ts'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import { executeToolFixture } from '@deepseek-ai/dsh-tool-testkit'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import { SharedServerStart } from '../src/startup.ts'
@@ -364,7 +364,7 @@ describe('inside an mcp-client connection generation', () => {
     await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
     const shared = new SharedServerStart('browser-fixture', vi.fn())
     const starts = async (): Promise<number[]> => (await readFile(join(root, 'events.ndjson'), 'utf8').catch(() => ''))
       .split('\n').filter(Boolean).map(line => JSON.parse(line) as { event: string; pid: number })
@@ -401,7 +401,7 @@ describe('inside an mcp-client connection generation', () => {
     const replayed = await mount('second')
     expect(Object.hasOwn(replayed.transport, 'start')).toBe(true)
     expect(replayed.transport.pid).toBeNull()
-    expect(ctx.tools.schemas().map(schema => schema.name)).toContain('mcp__second__visit')
+    expect(ctx.tools.getAll().map(schema => schema.name)).toContain('mcp__second__visit')
     expect(await starts()).toHaveLength(1)
 
     const result = await executeToolFixture(ctx, {

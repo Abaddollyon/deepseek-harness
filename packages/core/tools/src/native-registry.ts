@@ -1,13 +1,15 @@
 /** Registry whose entries are model-callable tools. @module */
 import type { ScopeKey } from '@deepseek-ai/dsh-scope'
 import type { ToolDefinition } from './contracts.ts'
+import { nativeIndexLead, renderDeferredIndex } from './defer.ts'
 import type { ToolRegistry } from './registry.ts'
 import { ToolEntries } from './entries.ts'
 
 /**
  * Registry whose entries are its registrations plus the entries of the
  * registries it includes. Each entry is a model-callable tool; as a root, it
- * offers every registration its scope sees.
+ * offers every registration its scope sees and lists deferred tools in the
+ * `tools:deferred` index until a direct `tool_search` call activates them.
  */
 export class NativeToolRegistry implements ToolRegistry {
   private readonly entries: ToolEntries
@@ -31,5 +33,9 @@ export class NativeToolRegistry implements ToolRegistry {
 
   getAll(scope?: ScopeKey): readonly ToolDefinition[] {
     return this.entries.getAll(scope)
+  }
+
+  deferredIndex(tools: readonly ToolDefinition[]): string {
+    return renderDeferredIndex(tools, nativeIndexLead)
   }
 }
