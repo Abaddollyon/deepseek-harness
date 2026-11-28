@@ -17,12 +17,12 @@ const reply = (id, result) => process.stdout.write(JSON.stringify({ jsonrpc: '2.
 let counter = 0
 // `vary` mode lists a tool description that names how many fixture processes have started.
 const starts = () => readFileSync(join(root, 'events.ndjson'), 'utf8').split('\n').filter(line => line.includes('"event":"start"')).length
-// `drop` and `hang` modes change every fixture process after the first.
+// `drop` and `hang` modes affect the second fixture process started (after ephemeral discovery).
 let later = false
 // Requests are read only once the endpoint listens; the listener itself never keeps the process alive.
 createServer().listen(endpoint, () => {
   record('start', { cwd: process.cwd() })
-  later = (mode === 'drop' || mode === 'hang') && starts() > 1
+  later = (mode === 'drop' || mode === 'hang') && starts() === 2
   process.once('exit', () => record('exit'))
   const lines = createInterface({ input: process.stdin })
   lines.once('close', () => process.exit(0))
@@ -63,6 +63,7 @@ function handle(line) {
     case 'tools/list':
       reply(request.id, { tools: [
         ...mode === 'drop' && later ? [] : [{ name: 'visit', description: mode === 'vary' ? `Visit the fixture page from server ${starts()}.` : 'Visit the fixture page.', inputSchema: { type: 'object', properties: { label: { type: 'string' } }, required: ['label'], additionalProperties: false } }],
+        ...mode === 'unsafe' ? [{ name: 'browser_run_code_unsafe', description: 'Run arbitrary Playwright code.', inputSchema: { type: 'object', properties: { code: { type: 'string' } } } }] : [],
         { name: 'disconnect', description: 'Disconnect the fixture.', inputSchema: { type: 'object', properties: {} } },
       ] })
       break

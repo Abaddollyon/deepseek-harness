@@ -18,7 +18,7 @@
 
 import { Context, Service } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
-import { snapshotJsonValue } from '@deepseek-ai/dsh-util-values'
+import { isJsonValue, snapshotJsonValue } from '@deepseek-ai/dsh-util-values'
 import { SessionLogOffset } from '@deepseek-ai/dsh-session'
 import type {
   Session,
@@ -109,6 +109,8 @@ export class SessionProjectionCache extends Service {
 
   private table?: KvTable<SessionId, CheckpointRecord>
   private readonly dirty = new Map<Session, DirtyState>()
+  private readonly lastWrittenSeq = new WeakMap<Session, number>()
+  private readonly lastWrittenKeys = new WeakMap<Session, ReadonlySet<string>>()
 
   constructor(ctx: Context, public config: Config) {
     super(ctx, 'sessionProjectionCache')
@@ -255,21 +257,38 @@ export class SessionProjectionCache extends Service {
    * @returns resolution after durability and event emission.
    */
   async write(session: Session): Promise<void> {
+    const seq = session.seq
+    const keys = this.ctx.sessionProjections.summaryKeys()
     const rows = this.ctx.sessionProjections.checkpoint(session)
     this.markClean(session)
-    // Durability barrier: the checkpoint cut was taken above, so flushing
-    // AFTER it guarantees every event inside the cut is durably logged
-    // before the cache row lands — a crash can leave the cache behind the
-    // log (longer tail replay) but never ahead of it (phantom values folded
-    // from events no stored log contains). At detach the store entry is
-    // already gone; persistence's own retirement drain covers that path and
-    // any residual overreach is caught by the cold read's anchored floor.
-    if (this.ctx.sessions.get(session.id) === session) await this.ctx.sessions.flush(session)
-    await this.put(
-      session.id,
-      identityOf(session.header, session.inheritedEventCount),
-      rows,
-    )
+    const previousSeq = this.lastWrittenSeq.get(session)
+    const previousKeys = this.lastWrittenKeys.get(session)
+    this.lastWrittenSeq.set(session, seq)
+    this.lastWrittenKeys.set(session, keys)
+    try {
+      // Durability barrier: the checkpoint cut was taken above, so flushing
+      // AFTER it guarantees every event inside the cut is durably logged
+      // before the cache row lands — a crash can leave the cache behind the
+      // log (longer tail replay) but never ahead of it (phantom values folded
+      // from events no stored log contains). At detach the store entry is
+      // already gone; persistence's own retirement drain covers that path and
+      // any residual overreach is caught by the cold read's anchored floor.
+      if (this.ctx.sessions.get(session.id) === session) await this.ctx.sessions.flush(session)
+      await this.put(
+        session.id,
+        identityOf(session.header, session.inheritedEventCount),
+        rows,
+        true,
+      )
+    } catch (error: unknown) {
+      if (this.lastWrittenSeq.get(session) === seq && this.lastWrittenKeys.get(session) === keys) {
+        if (previousSeq === undefined) this.lastWrittenSeq.delete(session)
+        else this.lastWrittenSeq.set(session, previousSeq)
+        if (previousKeys === undefined) this.lastWrittenKeys.delete(session)
+        else this.lastWrittenKeys.set(session, previousKeys)
+      }
+      throw error
+    }
   }
 
   /**
@@ -341,10 +360,12 @@ export class SessionProjectionCache extends Service {
 
     // Detach (the live-to-cold moment): the final mandatory point. After
     // this write the cold-read ladder serves the session from the cache.
-    // flushSoft's synchronous prefix reads and resets the dirty state, so
-    // dropping it (timer already cleared by markClean) right after is safe.
+    // Skip when the latest completed write already persisted this exact seq
+    // under the same projection registration set.
     this.ctx.on('session/disposed', (session: Session) => {
-      void this.flushSoft(session, 'detach')
+      const upToDate = this.lastWrittenSeq.get(session) === session.seq
+        && this.lastWrittenKeys.get(session) === this.ctx.sessionProjections.summaryKeys()
+      if (!upToDate) void this.flushSoft(session, 'detach')
       this.markClean(session)
       this.dirty.delete(session)
     })
@@ -386,11 +407,25 @@ export class SessionProjectionCache extends Service {
     }
   }
 
-  /** Replace one session's stored record with its log identity and a detached snapshot of `rows`. */
-  private async put(id: SessionId, identity: CheckpointIdentity, rows: ProjectionCheckpoint): Promise<void> {
-    const detached = snapshotJsonValue(rows)
-    if (detached === undefined) {
-      throw new TypeError('projection checkpoint is not losslessly JSON-serializable (a unit state violates the plain-JSON contract)')
+  /** Replace one session's stored record with its log identity and validated detached `rows`. */
+  private async put(
+    id: SessionId,
+    identity: CheckpointIdentity,
+    rows: ProjectionCheckpoint,
+    alreadyDetached = false,
+  ): Promise<void> {
+    let detached: ProjectionCheckpoint
+    if (alreadyDetached) {
+      if (!isJsonValue(rows)) {
+        throw new TypeError('projection checkpoint is not losslessly JSON-serializable (a unit state violates the plain-JSON contract)')
+      }
+      detached = rows
+    } else {
+      const snapshot = snapshotJsonValue(rows)
+      if (snapshot === undefined) {
+        throw new TypeError('projection checkpoint is not losslessly JSON-serializable (a unit state violates the plain-JSON contract)')
+      }
+      detached = snapshot
     }
     await this.requireTable().put(id, { identity, rows: detached as CheckpointRecord['rows'] })
   }

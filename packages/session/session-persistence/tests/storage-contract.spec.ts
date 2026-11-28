@@ -4,7 +4,7 @@
  */
 
 import { describe, expect, it } from 'vitest'
-import { SESSION_FORMAT_VERSION, type SessionId } from '@deepseek-ai/dsh-session'
+import { Session, SESSION_FORMAT_VERSION, type SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import {
   SessionAlreadyExistsError,
@@ -251,6 +251,19 @@ describe('materializeAppendBatch', () => {
       expect(() => materializeAppendBatch(events)).toThrow(TypeError)
       expect(() => materializeAppendBatch(events)).toThrow(/losslessly JSON-serializable/)
     }
+  })
+
+  it('reuses deeply frozen verified Session events inside a detached batch array', () => {
+    const session = Session.create(brandString<SessionId>('verified-batch'))
+    const event = session.append('turn/start', { turn: 1 })
+    const original = [event]
+    const batch = materializeAppendBatch(original)
+
+    expect(batch).not.toBe(original)
+    expect(batch).toHaveLength(1)
+    expect(batch[0]).toBe(event)
+    expect(Object.isFrozen(batch[0])).toBe(true)
+    expect(Object.isFrozen(batch[0]!.data)).toBe(true)
   })
 })
 

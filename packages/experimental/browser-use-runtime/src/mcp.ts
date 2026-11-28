@@ -12,7 +12,7 @@ import { mountWithTransportWrapper } from '@deepseek-ai/dsh-mcp-client/transport
 import { createScope } from '@deepseek-ai/dsh-scope'
 import type { Scope } from '@deepseek-ai/dsh-scope'
 import { BrowserSessionError, SessionResources } from './index.ts'
-import { SharedServerStart } from './startup.ts'
+import { SharedServerStart, ToolFilterTransport } from './startup.ts'
 import type { DeferredServerTransport } from './startup.ts'
 import type {} from '@deepseek-ai/dsh-browser-use'
 import { ToolContextUnavailableError, ToolRegistryUnavailableError } from '@deepseek-ai/dsh-tools'
@@ -117,6 +117,10 @@ export interface SessionMcpOptions {
   toolCallTimeoutMs?: number
   /** When each Session's server process starts. */
   serverStart: BrowserServerStart
+  /** Raw upstream MCP tool names hidden from discovery and refused at execution. */
+  blockedTools?: readonly string[]
+  /** Idle timeout in milliseconds before an inactive browser process is reaped; `0` disables. */
+  idleTimeoutMs?: number
 }
 
 interface ClientState {
@@ -172,6 +176,11 @@ export function mountSessionMcp(ctx: Context, options: SessionMcpOptions): void 
     : undefined
   const clients = new Map<Agent, ClientState>()
   const toolPrefix = `mcp__${options.name}__`
+  const blockedTools = new Set(options.blockedTools ?? [])
+  const blockedPublicNames = new Set([...blockedTools].map(rawName => `${toolPrefix}${rawName}`))
+  const openFiltered = (open: () => McpClient.Transport): McpClient.Transport => (
+    blockedTools.size === 0 ? open() : new ToolFilterTransport(open(), blockedTools, options.name)
+  )
   const resourceTools = new Set(['list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource'])
   let stopping = false
   let refreshingMasks = false
@@ -197,6 +206,7 @@ export function mountSessionMcp(ctx: Context, options: SessionMcpOptions): void 
     resources = new SessionResources(ctx, {
       label: options.name,
       exclusive: options.exclusive,
+      ...options.idleTimeoutMs === undefined ? {} : { idleTimeoutMs: options.idleTimeoutMs },
       async open(agent, signal) {
         const scope = createScope(ctx, agent)
         let cancellation: Promise<void> | undefined
@@ -231,21 +241,27 @@ export function mountSessionMcp(ctx: Context, options: SessionMcpOptions): void 
           // Reconnect is disabled, so the client opens at most one transport generation.
           const generation: { transport?: DeferredServerTransport } = {}
           let client: McpConnectionStatusHandle
-          if (shared === undefined) {
+          if (shared === undefined && blockedTools.size === 0) {
             // A host per Agent mounts the client in the Agent's scope and reports the tools that client registered.
             const host = new McpClient.McpClientHost(scope.ctx.isolate('mcpClientHost'))
             client = await host.mount(config).ready
+          } else if (shared === undefined) {
+            client = await mountWithTransportWrapper(scope.ctx, config, open => openFiltered(open)).ready
           } else {
             client = await mountWithTransportWrapper(scope.ctx, config, (open) => {
               // The replayed startup precedes the call that started the server, so it shares that call's timeout.
-              generation.transport = shared.wrap(open, config.toolCallTimeoutMs)
+              generation.transport = shared.wrap(() => openFiltered(open), config.toolCallTimeoutMs)
               return generation.transport
             }).ready
           }
           generation.transport?.commit()
+          await generation.transport?.rearm()
           signal.throwIfAborted()
           return {
             value: { scope, client },
+            async reap() {
+              await generation.transport?.rearm()
+            },
             close() {
               clients.delete(agent)
               return scope.dispose()
@@ -295,6 +311,9 @@ export function mountSessionMcp(ctx: Context, options: SessionMcpOptions): void 
       && typeof exec.arguments === 'object' && exec.arguments !== null
       && (exec.arguments as { server?: unknown }).server === options.name
     if (!exec.name.startsWith(toolPrefix) && !ownResource) return next()
+    if (blockedPublicNames.has(exec.name) && exec.definition !== undefined) {
+      throw new McpClient.McpToolError(`${options.name}: tool "${exec.name}" is blocked by browser provider policy`, 'MCP_TOOL_ERROR')
+    }
     const agent = exec.agent
     if (agent === undefined) throw new ToolContextUnavailableError(`${options.name}: browser tools require a calling Agent`)
     if (clients.get(agent)?.status !== 'ready') {

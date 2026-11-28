@@ -147,6 +147,45 @@ function applyTurnErrors(
   }
 }
 
+function sameFlatRecord(a: unknown, b: unknown): boolean {
+  if (a === b) return true
+  if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null) return false
+  if (Array.isArray(a) || Array.isArray(b)) return false
+  const leftEntries = Object.entries(a)
+  const rightEntries = Object.entries(b)
+  if (leftEntries.length !== rightEntries.length) return false
+  const right = b as Record<string, unknown>
+  for (const [key, value] of leftEntries) {
+    if (!Object.hasOwn(right, key) || !Object.is(value, right[key])) return false
+  }
+  return true
+}
+
+function sameAssistantRequest(
+  a: AssistantRequest | undefined,
+  b: AssistantRequest | undefined,
+): boolean {
+  if (a === b) return true
+  if (a === undefined || b === undefined) return false
+  return a.startSeq === b.startSeq
+    && a.turn === b.turn
+    && a.step === b.step
+    && a.startedAt === b.startedAt
+    && a.completedAt === b.completedAt
+    && a.status === b.status
+    && a.error === b.error
+    && a.errorCode === b.errorCode
+    && a.retry === b.retry
+    && a.maxRetries === b.maxRetries
+    && a.retryDelayMs === b.retryDelayMs
+    && a.resultSeq === b.resultSeq
+    && a.prompt === b.prompt
+    && a.promptChange === b.promptChange
+    && a.requestConfig === b.requestConfig
+    && sameFlatRecord(a.providerMetadata, b.providerMetadata)
+    && sameFlatRecord(a.usage, b.usage)
+}
+
 /** Simple keyed adapter retaining the old Trajectory snapshot and stage layout. */
 export class TrajectorySnapshotBuilder implements ConversationViewBuilder<
   TrajectoryConversationViewNode,
@@ -155,34 +194,64 @@ export class TrajectorySnapshotBuilder implements ConversationViewBuilder<
   private readonly nodes = new Map<string, TrajectoryConversationViewNode>()
   private readonly positions = new Map<string, number>()
   private contributions: TrajectoryConversationViewNode[] = []
+  private lastSnapshot: TrajectorySnapshot | undefined
   readonly empty = EMPTY_TRAJECTORY_SNAPSHOT
 
   replace(input: {
     readonly nodes: readonly TrajectoryConversationViewNode[]
   }): TrajectorySnapshot {
     this.nodes.clear()
+    this.lastSnapshot = undefined
     for (const node of input.nodes) this.nodes.set(node.key, node)
     this.rebuildContributions()
-    return this.snapshot()
+    this.lastSnapshot = this.snapshot()
+    return this.lastSnapshot
   }
 
   apply(input: {
     readonly upserts: readonly TrajectoryConversationViewNode[]
   }): TrajectorySnapshot {
     let structural = false
+    let partialOnly = this.lastSnapshot !== undefined
     for (const node of input.upserts) {
       const previous = this.nodes.get(node.key)
       this.nodes.set(node.key, node)
       if (previous === undefined || previous.anchorSeq !== node.anchorSeq) {
         structural = true
+        partialOnly = false
         continue
       }
       const position = this.positions.get(node.key)
-      if (position === undefined) structural = true
-      else this.contributions[position] = node
+      if (position === undefined) {
+        structural = true
+        partialOnly = false
+      } else {
+        this.contributions[position] = node
+        if (partialOnly) {
+          partialOnly = previous.data.kind === 'assistant'
+            && node.data.kind === 'assistant'
+            && previous.data.node === node.data.node
+            && sameAssistantRequest(previous.data.request, node.data.request)
+        }
+      }
+    }
+    if (partialOnly && this.lastSnapshot !== undefined) {
+      const partial = this.latestPartial()
+      if (partial === this.lastSnapshot.partial) return this.lastSnapshot
+      this.lastSnapshot = { ...this.lastSnapshot, partial }
+      return this.lastSnapshot
     }
     if (structural) this.rebuildContributions()
-    return this.snapshot()
+    this.lastSnapshot = this.snapshot()
+    return this.lastSnapshot
+  }
+
+  private latestPartial(): TrajectorySnapshot['partial'] {
+    for (let index = this.contributions.length - 1; index >= 0; index--) {
+      const data = this.contributions[index]?.data
+      if (data?.kind === 'assistant' && data.partial !== null) return data.partial
+    }
+    return null
   }
 
   private snapshot(): TrajectorySnapshot {

@@ -6579,6 +6579,66 @@ describe('workspace context inbox synchronization', () => {
     }
   })
 
+  it('discovers nested AGENTS.md files touched by apply_patch (add, update, delete, and move)', async () => {
+    const root = await tempRepo()
+    const home = await tempRepo()
+    try {
+      await mkdir(join(root, '.git'), { recursive: true })
+      await write(join(root, 'pkg-add/AGENTS.md'), 'rules for added package')
+      await write(join(root, 'pkg-update/AGENTS.md'), 'rules for updated package')
+      await write(join(root, 'pkg-update/file.txt'), 'before\n')
+      await write(join(root, 'pkg-move-dest/AGENTS.md'), 'rules for move destination')
+      await write(join(root, 'pkg-delete/AGENTS.md'), 'rules for deleted package')
+      await write(join(root, 'pkg-delete/obsolete.txt'), 'bye\n')
+      await write(join(root, 'pkg-ignored/AGENTS.md'), 'hunk body should not trigger discovery')
+      const ctx = new Context()
+      provideWorkingDirectoryFixture(ctx)
+      pinHarnessHome(home)
+      await mountFileToolsAndAgentInstructions(ctx, { maxBytes: 65536 })
+      const agent = await stubAgent(root)
+
+      const patch = [
+        '*** Begin Patch',
+        '*** Add File: pkg-add/new.txt',
+        '+hello',
+        '+*** Add File: pkg-ignored/fake.txt',
+        '*** Update File: pkg-update/file.txt',
+        '*** Move to: pkg-move-dest/moved.txt',
+        '@@',
+        '-before',
+        '+after',
+        '*** Delete File: pkg-delete/obsolete.txt',
+        '*** End Patch',
+      ].join('\n')
+
+      const result = await executeToolFixture(ctx, {
+        signal: testToolSignal,
+        callId: brandString<ToolCallId>('apply-patch-nested'),
+        name: 'apply_patch',
+        arguments: { input: patch },
+        agent,
+      })
+      expect(result.isError).toBe(false)
+      await syncAgentInstructions(ctx, agent)
+
+      await vi.waitFor(() => {
+        expect(agent.inbox.nextStep).toHaveLength(1)
+        const text = blocksText(agent.inbox.nextStep[0]?.content)
+        expect(text).toContain('rules for added package')
+        expect(text).toContain('rules for updated package')
+        expect(text).toContain('rules for move destination')
+        expect(text).toContain('rules for deleted package')
+        expect(text).not.toContain('hunk body should not trigger discovery')
+      })
+
+      await ctx.fiber.dispose()
+    } finally {
+      vi.unstubAllEnvs()
+      await rm(root, { recursive: true, force: true })
+      await rm(home, { recursive: true, force: true })
+    }
+  })
+
 })
 
 describe('workspace context plugin export shape', () => {

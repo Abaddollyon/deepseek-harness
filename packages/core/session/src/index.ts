@@ -8,7 +8,7 @@
 
 import { Context, Service } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
-import { assertNever, deepFreeze, snapshotJsonValue } from '@deepseek-ai/dsh-util-values'
+import { assertNever, deepFreeze, snapshotFrozenJsonValue } from '@deepseek-ai/dsh-util-values'
 import { scopeOf, scopeTarget } from '@deepseek-ai/dsh-scope'
 import type { Scoped } from '@deepseek-ai/dsh-scope'
 import type { Message } from '@deepseek-ai/dsh-llm'
@@ -266,6 +266,11 @@ export function pluginRecordOf(event: SessionEvent): PluginRecord | undefined {
   return { type, seq: event.seq, time: event.time, data: event.data }
 }
 
+const EMPTY_SURFACE: Readonly<{
+  sourceEventSeqs?: SurfaceIntent['sourceEventSeqs']
+  surfaceOp?: SurfaceIntent['surfaceOp']
+}> = Object.freeze({})
+
 /** Copy live append inputs before sequence assignment. */
 function snapshotAppend(
   type: SessionEventType,
@@ -277,12 +282,14 @@ function snapshotAppend(
   if (type === 'workspace/roots') throw new Error(`${subject}: workspace/roots is recorded only when a Session is created`)
   const surfaceOp = opts?.surfaceOp
   const sourceEventSeqs = opts?.sourceEventSeqs
-  const dataSnapshot = snapshotJsonValue(data)
+  const dataSnapshot = snapshotFrozenJsonValue(data)
   if (dataSnapshot === undefined) throw new Error(`${subject} carries non-JSON-serializable data`)
-  const surface = snapshotJsonValue({
-    ...sourceEventSeqs === undefined ? {} : { sourceEventSeqs },
-    ...surfaceOp === undefined ? {} : { surfaceOp },
-  })
+  const surface = sourceEventSeqs === undefined && surfaceOp === undefined
+    ? EMPTY_SURFACE
+    : snapshotFrozenJsonValue({
+      ...sourceEventSeqs === undefined ? {} : { sourceEventSeqs },
+      ...surfaceOp === undefined ? {} : { surfaceOp },
+    })
   if (surface === undefined) throw new Error(`${subject} carries non-JSON-serializable surface metadata`)
   return { type, data: dataSnapshot, surface }
 }
@@ -295,7 +302,9 @@ function samePaths(left: readonly string[], right: readonly string[]): boolean {
 /** Construct and validate one live event from detached inputs. */
 function createAppendEvent(snapshot: ReturnType<typeof snapshotAppend>, seq: SessionSeq): SessionEvent {
   const { type, data, surface } = snapshot
-  const event = deepFreeze({ type, seq, time: Date.now(), data, ...surface } as SessionEvent)
+  const event = snapshotFrozenJsonValue({ type, seq, time: Date.now(), data, ...surface } as SessionEvent)
+  /* v8 ignore next -- type, seq, time, data, and surface are already validated lossless JSON. */
+  if (event === undefined) throw new Error(`session event "${type}" at seq ${seq} is not losslessly JSON-serializable`)
   validateSessionEventData(event, `session event "${type}" at seq ${seq}`)
   return event
 }
@@ -465,7 +474,7 @@ export class Session {
    * @throws when the roots are not nonempty unique absolute paths or not losslessly JSON-serializable.
    */
   private recordWorkspaceRoots(additionalPaths: readonly string[]): readonly string[] {
-    const event = snapshotJsonValue({
+    const event = snapshotFrozenJsonValue({
       type: 'workspace/roots',
       seq: SessionSeq(0),
       time: Date.now(),
@@ -475,7 +484,7 @@ export class Session {
     if (event === undefined) throw new Error('session additional paths are not losslessly JSON-serializable')
     const roots = workspaceRootsOf(event, 'session creation')
     this.surfaceManager.validateNext(event)
-    this.log.push(deepFreeze(event))
+    this.log.push(event)
     return roots
   }
 
@@ -677,12 +686,12 @@ export class Session {
    */
   #appendRecord(type: PluginRecordType, data: unknown): SessionSeq {
     this.publicationEntry()
-    const dataSnapshot = snapshotJsonValue(data)
+    const dataSnapshot = snapshotFrozenJsonValue(data)
     if (dataSnapshot === undefined) {
       throw new Error(`plugin record "${type}" carries non-JSON-serializable data`)
     }
     const entry = this.publicationEntry()
-    const record: unknown = deepFreeze({
+    const record: unknown = snapshotFrozenJsonValue({
       type,
       seq: SessionSeq(this.log.length),
       time: Date.now(),

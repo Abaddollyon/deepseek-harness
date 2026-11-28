@@ -10,7 +10,7 @@ import {
   KNOWN_SESSION_EVENT_TYPES,
   SESSION_FORMAT_VERSION,
 } from '@deepseek-ai/dsh-session'
-import { snapshotJsonValue } from '@deepseek-ai/dsh-util-values'
+import { hasPlainPrototype, isVerifiedFrozenJsonValue, snapshotJsonValue } from '@deepseek-ai/dsh-util-values'
 import type { SessionEvent, SessionHeader, SessionId } from '@deepseek-ai/dsh-session'
 import {
   SessionFormatUnsupportedError,
@@ -120,6 +120,9 @@ export function materializeCreateHeader(header: SessionHeader): SessionHeader {
   return snapshot
 }
 
+const BATCH_NON_JSON_MESSAGE =
+  'session event batch is not losslessly JSON-serializable because it contains non-JSON-serializable data'
+
 /**
  * Validate and deep-snapshot one append batch in a single traversal, so the
  * checked value is exactly the value persisted (a check followed by a copy
@@ -129,9 +132,31 @@ export function materializeCreateHeader(header: SessionHeader): SessionHeader {
  * @throws {TypeError} when any event data is not losslessly JSON-serializable.
  */
 export function materializeAppendBatch(events: readonly SessionEvent[]): readonly SessionEvent[] {
-  const batch = snapshotJsonValue(events)
-  if (batch === undefined) {
-    throw new TypeError('session event batch is not losslessly JSON-serializable because it contains non-JSON-serializable data')
+  const input = events
+  if (!Array.isArray(events) || !hasPlainPrototype(events)) {
+    const batch = snapshotJsonValue(input)
+    if (batch === undefined) throw new TypeError(BATCH_NON_JSON_MESSAGE)
+    return batch
+  }
+  const length = events.length
+  if (!Number.isInteger(length) || Reflect.ownKeys(events).length !== length + 1) {
+    const batch = snapshotJsonValue(input)
+    if (batch === undefined) throw new TypeError(BATCH_NON_JSON_MESSAGE)
+    return batch
+  }
+  const batch: SessionEvent[] = []
+  for (let index = 0; index < length; index++) {
+    if (!Object.prototype.hasOwnProperty.call(events, index)) {
+      throw new TypeError(BATCH_NON_JSON_MESSAGE)
+    }
+    const event = events[index]
+    if (isVerifiedFrozenJsonValue(event)) {
+      batch.push(event as SessionEvent)
+    } else {
+      const snapshot = snapshotJsonValue(event)
+      if (snapshot === undefined) throw new TypeError(BATCH_NON_JSON_MESSAGE)
+      batch.push(snapshot as SessionEvent)
+    }
   }
   return batch
 }

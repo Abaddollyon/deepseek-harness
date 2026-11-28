@@ -299,4 +299,64 @@ describe('TrajectorySnapshotBuilder', () => {
     expect(builder.apply({ upserts: [middle] }).requests.map(request => request.startSeq))
       .toEqual([1, 3, 5])
   })
+
+  it('keeps finalized eventNodes, requests, and maps reference-stable across streaming partial-only updates', () => {
+    const builder = new TrajectorySnapshotBuilder()
+    const baseRunningRequest: Extract<RequestView, { purpose: 'assistant' }> = {
+      purpose: 'assistant',
+      startSeq: 4,
+      turn: 1,
+      step: 2,
+      startedAt: 100,
+      completedAt: null,
+      status: 'running',
+    }
+    const initial = builder.replace({
+      nodes: [
+        contribution('assistant:1', 1, {
+          kind: 'assistant',
+          partial: null,
+          request: assistantRequest(1, 1),
+        }),
+        contribution('assistant:2', 4, {
+          kind: 'assistant',
+          partial: { turn: 1, step: 2, blocks: [{ kind: 'text', text: 'Hel' }] },
+          request: baseRunningRequest,
+        }),
+      ],
+    })
+
+    // Streaming delta creates a fresh structurally-identical request object and updated partial text.
+    const nextPartial = { turn: 1, step: 2, blocks: [{ kind: 'text' as const, text: 'Hello world' }] }
+    const streamed = builder.apply({
+      upserts: [
+        contribution('assistant:2', 4, {
+          kind: 'assistant',
+          partial: nextPartial,
+          request: { ...baseRunningRequest },
+        }),
+      ],
+    })
+
+    expect(streamed.partial).toBe(nextPartial)
+    expect(streamed.eventNodes).toBe(initial.eventNodes)
+    expect(streamed.requests).toBe(initial.requests)
+    expect(streamed.eventLocations).toBe(initial.eventLocations)
+    expect(streamed.callSchemas).toBe(initial.callSchemas)
+    expect(streamed.runningCalls).toBe(initial.runningCalls)
+
+    // When the request settles (status changes from running -> complete), requests rebuilds.
+    const settled = builder.apply({
+      upserts: [
+        contribution('assistant:2', 4, {
+          kind: 'assistant',
+          partial: null,
+          request: { ...baseRunningRequest, status: 'complete', completedAt: 150 },
+        }),
+      ],
+    })
+    expect(settled.partial).toBeNull()
+    expect(settled.requests).not.toBe(streamed.requests)
+    expect(settled.requests[1]?.status).toBe('complete')
+  })
 })

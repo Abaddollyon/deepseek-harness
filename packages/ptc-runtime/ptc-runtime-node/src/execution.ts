@@ -4,12 +4,26 @@ import { isAbsolute } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { PtcRuntimeError, type PtcProgramFormat, type PtcRunRequest, type PtcRunResult, type PtcRunSpec } from '@deepseek-ai/dsh-ptc-runtime'
 import { assertNever } from '@deepseek-ai/dsh-util-values'
-import { clampTimeout } from '@deepseek-ai/dsh-timeout'
+import { clampTimeout, MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
 import type { ResolvedConfig } from './config.ts'
 import { validateBindings } from './bindings.ts'
 import type { PolicyProcesses } from './policy-processes.ts'
 import { ProgramWorker } from './worker.ts'
 import { quietRuntimeCall } from './environment.ts'
+
+/** Default idle duration (milliseconds) before a retained persistent worker is reaped. */
+export const DEFAULT_IDLE_TIMEOUT_MS = 300_000
+
+/** Default maximum number of retained persistent workers kept alive concurrently. */
+export const DEFAULT_MAX_PERSISTENT_WORKERS = 16
+
+/** Optional retention-bound overrides for {@link createExecution}. */
+export interface NodeExecutionOptions {
+  /** Idle duration in milliseconds before a retained worker is disposed; `0` disables reaping. */
+  readonly idleTimeoutMs?: number
+  /** Maximum retained persistent workers before least-recently-used idle workers are evicted; `0` is unlimited. */
+  readonly maxPersistentWorkers?: number
+}
 
 /** Syntax, state retention and model guidance selected during provider construction. */
 export interface ExecutionMode {
@@ -32,16 +46,33 @@ export interface ExecutionMode {
  * @param ctx - Provider lifecycle and execution services.
  * @param config - Validated configuration with loader defaults.
  * @param processes - Policy invalidation and process cleanup coordination.
+ * @param options - Optional idle-reaper and LRU retention bounds for persistent workers.
  * @returns Mode selection and temporary or retained execution through one process implementation.
  */
-export function createExecution(ctx: Context, config: ResolvedConfig, processes: PolicyProcesses): NodeExecution {
-  return new NodeExecution(ctx, config, processes, resolveMode(config))
+export function createExecution(
+  ctx: Context,
+  config: ResolvedConfig,
+  processes: PolicyProcesses,
+  options?: NodeExecutionOptions,
+): NodeExecution {
+  return new NodeExecution(ctx, config, processes, resolveMode(config), options)
+}
+
+interface RetainedEntry {
+  readonly worker: ProgramWorker
+  readonly owner: WeakRef<object>
+  active: boolean
+  idleTimer: ReturnType<typeof setTimeout> | undefined
 }
 
 /** Temporary processes and optional object-owned reuse share one process implementation. */
 class NodeExecution {
   private readonly owners = new WeakMap<object, ProgramWorker>()
   private readonly workers = new Set<ProgramWorker>()
+  private readonly retained = new Map<ProgramWorker, RetainedEntry>()
+  private readonly reaping = new WeakMap<object, Promise<void>>()
+  private readonly idleTimeoutMs: number
+  private readonly maxPersistentWorkers: number
 
   /**
    * Own process instances and optional owner lookup for one provider.
@@ -49,14 +80,29 @@ class NodeExecution {
    * @param config - Validated limits and selected executable.
    * @param processes - Provider-owned policy invalidation and cleanup.
    * @param mode - Program syntax and TypeScript erasure.
+   * @param options - Optional idle-reaper and LRU retention bounds.
    */
   constructor(
     private readonly ctx: Context, private readonly config: ResolvedConfig,
     private readonly processes: PolicyProcesses, readonly mode: ExecutionMode,
-  ) {}
+    options?: NodeExecutionOptions,
+  ) {
+    const idleTimeoutMs = options?.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS
+    const maxPersistentWorkers = options?.maxPersistentWorkers ?? DEFAULT_MAX_PERSISTENT_WORKERS
+    if (!Number.isFinite(idleTimeoutMs) || idleTimeoutMs < 0 || idleTimeoutMs > MAX_TIMER_DELAY_MS) {
+      throw new Error('ptc-runtime-node: idleTimeoutMs must be finite and between 0 and the supported timer range')
+    }
+    if (!Number.isSafeInteger(maxPersistentWorkers) || maxPersistentWorkers < 0) {
+      throw new Error('ptc-runtime-node: maxPersistentWorkers must be a non-negative integer')
+    }
+    this.idleTimeoutMs = idleTimeoutMs
+    this.maxPersistentWorkers = maxPersistentWorkers
+  }
 
   /** Stop every owned process, retaining failed cleanup for a later retry. */
   async dispose(): Promise<void> {
+    for (const entry of this.retained.values()) this.clearIdleTimer(entry)
+    this.retained.clear()
     const results = await Promise.allSettled([...this.workers].map(async (worker) => {
       await worker.dispose()
       this.workers.delete(worker)
@@ -95,9 +141,13 @@ class NodeExecution {
       || worker.policy.sessionId !== spec.sandboxPolicy.sessionId)) {
       throw new PtcRuntimeError('persistent PTC: release the retained environment before changing its sandbox policy', 'PTC_RUNTIME_CONFLICT')
     }
+    let entry: RetainedEntry | undefined
     // Retained processes keep their launch-time directory grants until release.
     if (!worker || worker.closed) {
-      if (worker) this.workers.delete(worker)
+      if (worker) {
+        this.removeRetained(worker)
+        this.workers.delete(worker)
+      }
       // Direct callers can own mutable policy arrays; the retained process owns its grant snapshot.
       worker = new ProgramWorker(this.ctx, this.config, {
         ...spec.sandboxPolicy,
@@ -106,10 +156,32 @@ class NodeExecution {
           : { additionalWritableRoots: [...spec.sandboxPolicy.additionalWritableRoots] },
       }, this.processes, this.mode, owner !== undefined, initialization)
       this.workers.add(worker)
-      if (owner !== undefined) this.owners.set(owner, worker)
+      if (owner !== undefined) {
+        this.owners.set(owner, worker)
+        entry = { worker, owner: new WeakRef(owner), active: true, idleTimer: undefined }
+        this.retained.set(worker, entry)
+        this.evictExcessIdle()
+      }
+    } else if (owner !== undefined) {
+      entry = this.retained.get(worker)
+      if (entry !== undefined) {
+        this.clearIdleTimer(entry)
+        entry.active = true
+        this.touchRetained(entry)
+      }
     }
     try { return await worker.run(spec, bindings) } finally {
       if (worker.cleanupComplete) this.workers.delete(worker)
+      if (entry !== undefined) {
+        entry.active = false
+        if (worker.closed) {
+          this.removeRetained(worker)
+        } else if (this.retained.get(worker) === entry) {
+          this.touchRetained(entry)
+          this.armIdleTimer(entry)
+          this.evictExcessIdle()
+        }
+      }
     }
   }
 
@@ -120,10 +192,76 @@ class NodeExecution {
    */
   async release(owner: object): Promise<void> {
     const worker = this.owners.get(owner)
-    if (!worker) return
-    await worker.dispose()
-    if (this.owners.get(owner) === worker) this.owners.delete(owner)
-    this.workers.delete(worker)
+    if (worker !== undefined) {
+      this.removeRetained(worker)
+      await worker.dispose()
+      if (this.owners.get(owner) === worker) this.owners.delete(owner)
+      this.workers.delete(worker)
+    }
+    const pendingReap = this.reaping.get(owner)
+    if (pendingReap !== undefined) await pendingReap
+  }
+
+  private clearIdleTimer(entry: RetainedEntry): void {
+    if (entry.idleTimer !== undefined) {
+      clearTimeout(entry.idleTimer)
+      entry.idleTimer = undefined
+    }
+  }
+
+  private removeRetained(worker: ProgramWorker): void {
+    const entry = this.retained.get(worker)
+    if (entry === undefined) return
+    this.clearIdleTimer(entry)
+    this.retained.delete(worker)
+  }
+
+  private touchRetained(entry: RetainedEntry): void {
+    this.retained.delete(entry.worker)
+    this.retained.set(entry.worker, entry)
+  }
+
+  private armIdleTimer(entry: RetainedEntry): void {
+    this.clearIdleTimer(entry)
+    if (this.idleTimeoutMs <= 0) return
+    const timer = setTimeout(() => {
+      entry.idleTimer = undefined
+      if (entry.active || entry.worker.closed || this.retained.get(entry.worker) !== entry) return
+      void this.reapWorker(entry)
+    }, this.idleTimeoutMs)
+    timer.unref()
+    entry.idleTimer = timer
+  }
+
+  private evictExcessIdle(): void {
+    if (this.maxPersistentWorkers <= 0 || this.retained.size <= this.maxPersistentWorkers) return
+    for (const entry of this.retained.values()) {
+      if (this.retained.size <= this.maxPersistentWorkers) break
+      if (entry.active) continue
+      void this.reapWorker(entry)
+    }
+  }
+
+  private reapWorker(entry: RetainedEntry): Promise<void> {
+    this.clearIdleTimer(entry)
+    this.retained.delete(entry.worker)
+    const owner = entry.owner.deref()
+    if (owner !== undefined && this.owners.get(owner) === entry.worker) {
+      this.owners.delete(owner)
+    }
+    const cleanup = entry.worker.dispose().then(() => {
+      if (entry.worker.cleanupComplete) this.workers.delete(entry.worker)
+    }, (error: unknown) => {
+      this.ctx.logger.warn(`persistent PTC idle worker cleanup failed: ${String(error)}`)
+    })
+    if (owner !== undefined) {
+      const tracked = cleanup.finally(() => {
+        if (this.reaping.get(owner) === tracked) this.reaping.delete(owner)
+      })
+      this.reaping.set(owner, tracked)
+      return tracked
+    }
+    return cleanup
   }
 }
 

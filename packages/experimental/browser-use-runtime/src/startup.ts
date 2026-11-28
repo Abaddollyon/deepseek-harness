@@ -52,6 +52,7 @@ interface StartupRecord {
 /** One exchange being recorded by the transport whose server answers it. */
 interface Recording {
   readonly steps: RecordedStep[]
+  readonly entries: { readonly message: JSONRPCMessage; readonly step: RecordedStep }[]
   /** Recorded requests still waiting for their reply. */
   readonly pending: Map<RequestId, RecordedStep>
   replayable: boolean
@@ -70,12 +71,13 @@ interface AnsweredMessage {
   readonly message: JSONRPCMessage
   readonly method: string
   readonly id?: RequestId
-  readonly reply?: Reply
+  reply?: Reply
 }
 
 type State =
   | { readonly kind: 'new' }
   | { readonly kind: 'replay'; readonly steps: readonly StartupStep[]; next: number }
+  | { readonly kind: 'parked' }
   | { readonly kind: 'live'; readonly server: Transport }
   | { readonly kind: 'closed' }
 
@@ -230,6 +232,8 @@ export class DeferredServerTransport implements Transport {
   private readonly answered: AnsweredMessage[] = []
   private readonly withheld = new Map<RequestId, PromiseWithResolvers<Reply | undefined>>()
   private recording: Recording | undefined
+  private canRearm = false
+  private parking: Promise<void> | undefined
   private supportedVersions: string[] | undefined
   private protocolVersion: string | undefined
   private closeReported = false
@@ -271,7 +275,9 @@ export class DeferredServerTransport implements Transport {
       this.state = { kind: 'replay', steps: claim.steps, next: 0 }
       return
     }
-    if (claim.kind === 'record') this.recording = { steps: [], pending: new Map(), replayable: true, finish: claim.finish }
+    if (claim.kind === 'record') {
+      this.recording = { steps: [], entries: [], pending: new Map(), replayable: true, finish: claim.finish }
+    }
     await this.startServer()
   }
 
@@ -299,7 +305,31 @@ export class DeferredServerTransport implements Transport {
     if (recording === undefined) return
     this.recording = undefined
     const replayable = recording.replayable && recording.pending.size === 0 && announcesToolChanges(recording.steps)
+    if (replayable) {
+      this.answered.length = 0
+      for (const { message, step } of recording.entries) {
+        const id = 'id' in message ? message.id : undefined
+        this.answered.push({
+          message: structuredClone(message),
+          method: step.method,
+          ...id === undefined ? {} : { id },
+          ...step.reply === undefined ? {} : { reply: structuredClone(step.reply) },
+        })
+      }
+      this.canRearm = true
+    }
     recording.finish(replayable ? { kind: 'replayable', steps: structuredClone(recording.steps) } : { kind: 'unreplayable' })
+  }
+
+  /**
+   * Close an active replayable server process without closing this transport and return to the
+   * deferred state so a subsequent message transparently starts a fresh server process.
+   * No-op when no server is running or the startup exchange cannot be replayed.
+   */
+  rearm(): Promise<void> {
+    const parked = this.outbound.then(() => this.parkServer())
+    this.outbound = parked.catch(() => undefined)
+    return parked
   }
 
   /** Forward the negotiated versions to the server once it starts. */
@@ -317,10 +347,29 @@ export class DeferredServerTransport implements Transport {
   /** Close the started server, if any, and report closure once. */
   async close(): Promise<void> {
     const state = this.state
+    const parking = this.parking
     this.state = { kind: 'closed' }
     this.stopped.abort(this.disconnected())
     if (state.kind === 'live') await state.server.close()
+    if (parking !== undefined) await parking.catch(() => undefined)
     this.reportClose()
+  }
+
+  private async parkServer(): Promise<void> {
+    const state = this.state
+    if (state.kind !== 'live' || !this.canRearm) return
+    const server = state.server
+    server.onmessage = undefined
+    server.onerror = undefined
+    server.onclose = undefined
+    this.state = { kind: 'parked' }
+    const closing = server.close()
+    this.parking = closing
+    try {
+      await closing
+    } finally {
+      if (this.parking === closing) this.parking = undefined
+    }
   }
 
   private async dispatch(message: JSONRPCMessage, options: SendOptions): Promise<void> {
@@ -336,9 +385,13 @@ export class DeferredServerTransport implements Transport {
           ...id === undefined ? {} : { id },
           ...step.reply === undefined ? {} : { reply: step.reply },
         })
+        if (state.next === state.steps.length) this.canRearm = true
         if (id !== undefined && step.reply !== undefined) this.deliverLater(responseTo(id, replayedReply(step, step.reply)))
         return
       }
+      if (state.next < state.steps.length) this.canRearm = false
+      await this.startServer()
+    } else if (state.kind === 'parked') {
       await this.startServer()
     }
     const current = this.state
@@ -364,7 +417,8 @@ export class DeferredServerTransport implements Transport {
       await unlessAborted(server.start(), expired.signal)
       let toolsChanged = false
       let changed = false
-      for (const { message, method, id, reply } of this.answered.splice(0)) {
+      for (const entry of this.answered) {
+        const { message, method, id, reply } = entry
         if (id === undefined || reply === undefined) {
           await unlessAborted(server.send(message), expired.signal)
           continue
@@ -376,6 +430,7 @@ export class DeferredServerTransport implements Transport {
         if (actual === undefined) throw this.disconnected()
         if (isDeepStrictEqual(actual, reply)) continue
         changed = true
+        entry.reply = structuredClone(actual)
         if (method === 'tools/list') toolsChanged = true
       }
       if (changed) this.record.invalidate()
@@ -400,7 +455,11 @@ export class DeferredServerTransport implements Transport {
         withheld.resolve(replyOf(message))
         return
       }
-      this.recordReply(message.id, message)
+      const recorded = this.recordReply(message.id, message)
+      if (recorded !== undefined && recorded.reply !== undefined && initializedTools(recorded) !== undefined) {
+        this.onmessage?.(responseTo(message.id, replayedReply(recorded, recorded.reply)), extra)
+        return
+      }
     }
     this.onmessage?.(message, extra)
   }
@@ -414,15 +473,17 @@ export class DeferredServerTransport implements Transport {
     }
     const step: RecordedStep = { method: message.method, params: message.params }
     recording.steps.push(step)
+    recording.entries.push({ message, step })
     if ('id' in message) recording.pending.set(message.id, step)
   }
 
-  private recordReply(id: RequestId, message: ResultResponse | ErrorResponse): void {
+  private recordReply(id: RequestId, message: ResultResponse | ErrorResponse): RecordedStep | undefined {
     const pending = this.recording?.pending
     const step = pending?.get(id)
-    if (pending === undefined || step === undefined) return
+    if (pending === undefined || step === undefined) return undefined
     pending.delete(id)
     step.reply = replyOf(message)
+    return step
   }
 
   private deliverLater(message: JSONRPCMessage): void {
@@ -446,5 +507,98 @@ export class DeferredServerTransport implements Transport {
 
   private disconnected(): Error {
     return new Error(`${this.record.label}: the browser server transport is not connected`)
+  }
+}
+
+/**
+ * Stdio transport filter that removes blocked upstream tool names from every
+ * `tools/list` response and refuses outgoing `tools/call` requests targeting them.
+ */
+export class ToolFilterTransport implements Transport {
+  onclose?: () => void
+  onerror?: (error: Error) => void
+  onmessage?: MessageHandler
+
+  private readonly listRequests = new Set<RequestId>()
+
+  /**
+   * @param inner - underlying MCP transport to filter.
+   * @param blockedTools - raw upstream tool names hidden from discovery and invocation.
+   * @param label - provider name used in diagnostics.
+   */
+  constructor(
+    private readonly inner: Transport,
+    private readonly blockedTools: ReadonlySet<string>,
+    private readonly label: string,
+  ) {
+    inner.onmessage = (message, extra) => { this.handleIncoming(message, extra) }
+    inner.onerror = (error) => { this.onerror?.(error) }
+    inner.onclose = () => {
+      this.listRequests.clear()
+      this.onclose?.()
+    }
+  }
+
+  /** Process id of the wrapped server transport, if exposed. */
+  get pid(): number | null {
+    return 'pid' in this.inner && typeof this.inner.pid === 'number' ? this.inner.pid : null
+  }
+
+  /** The server inherits the Host's standard error, so no stream is piped. */
+  get stderr(): null {
+    return null
+  }
+
+  /** Start the underlying transport. */
+  start(): Promise<void> {
+    return this.inner.start()
+  }
+
+  /**
+   * Forward one client message unless it invokes a blocked upstream tool.
+   * @param message - client request, notification, or response.
+   * @param options - SDK send options, forwarded to the wrapped transport.
+   */
+  send(message: JSONRPCMessage, options?: SendOptions): Promise<void> {
+    if ('method' in message) {
+      if (message.method === 'tools/call' && isRecord(message.params)
+        && typeof message.params.name === 'string' && this.blockedTools.has(message.params.name)) {
+        return Promise.reject(new Error(`${this.label}: tool "${message.params.name}" is blocked by browser provider policy`))
+      }
+      if (message.method === 'tools/list' && 'id' in message) {
+        this.listRequests.add(message.id)
+      }
+    }
+    return this.inner.send(message, options)
+  }
+
+  /** Forward supported protocol versions to the wrapped transport. */
+  setSupportedProtocolVersions(versions: string[]): void {
+    this.inner.setSupportedProtocolVersions?.(versions)
+  }
+
+  /** Forward the negotiated protocol version to the wrapped transport. */
+  setProtocolVersion(version: string): void {
+    this.inner.setProtocolVersion?.(version)
+  }
+
+  /** Close the underlying transport. */
+  close(): Promise<void> {
+    this.listRequests.clear()
+    return this.inner.close()
+  }
+
+  private handleIncoming(message: JSONRPCMessage, extra: MessageExtra): void {
+    if (!('method' in message) && message.id !== undefined && this.listRequests.has(message.id)) {
+      this.listRequests.delete(message.id)
+      if ('result' in message && isRecord(message.result) && Array.isArray(message.result.tools)) {
+        const filtered = message.result.tools.filter(
+          tool => !(isRecord(tool) && typeof tool.name === 'string' && this.blockedTools.has(tool.name)),
+        )
+        this.onmessage?.({ ...message, result: { ...message.result, tools: filtered } }, extra)
+        return
+      }
+    }
+    this.onmessage?.(message, extra)
   }
 }

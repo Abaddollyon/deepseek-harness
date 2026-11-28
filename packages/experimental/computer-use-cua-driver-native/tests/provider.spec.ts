@@ -11,6 +11,7 @@ import type { ComputerUseProviderName } from '@deepseek-ai/dsh-computer-use/type
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import type { ToolCallId } from '@deepseek-ai/dsh-llm'
+import type { SessionId } from '@deepseek-ai/dsh-session'
 import * as NativeProvider from '../src/index.ts'
 import { catalog, fixture, resetFixture } from './fixtures/cua-driver.ts'
 
@@ -76,6 +77,30 @@ describe('Cua Driver native provider', () => {
       expect(prompt).toContain('On macOS, cursor-overlay operations may return facility_unavailable')
     } finally {
       if (original !== undefined) Object.defineProperty(process, 'platform', original)
+    }
+  })
+
+  it('suppresses desktop guidance for scoped Agents whose native tools are restricted', async () => {
+    const { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } = await import('@deepseek-ai/dsh-agent-loop-testkit')
+    const scopedCtx = new Context()
+    try {
+      await mountAgentLoopTestDependencies(scopedCtx)
+      await scopedCtx.plugin(ComputerUseRegistry)
+      const harness = await mountAgentLoopTestHarness(scopedCtx)
+      await scopedCtx.plugin(NativeProvider, { platform: 'linux' })
+      const restricted = await harness.create(brandString<SessionId>('restricted-agent'), {})
+      const peer = await harness.create(brandString<SessionId>('peer-agent'), {})
+      const allNames = scopedCtx.tools.getAll().map(tool => tool.name)
+      restricted.ctx.tools.restrict({ deny: allNames })
+
+      const restrictedPrompt = (await scopedCtx.systemPrompt.assemble({ scope: restricted })).sections
+        .map(section => section.text).join('\n')
+      const peerPrompt = (await scopedCtx.systemPrompt.assemble({ scope: peer })).sections
+        .map(section => section.text).join('\n')
+      expect(restrictedPrompt).not.toContain('Cua Driver native computer-use tools operate the host desktop.')
+      expect(peerPrompt).toContain('Cua Driver native computer-use tools operate the host desktop.')
+    } finally {
+      await scopedCtx.fiber.dispose()
     }
   })
 

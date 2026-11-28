@@ -49,6 +49,31 @@ describe('workflow guest callbacks', () => {
     expect(test.disposed).toEqual([1])
   })
 
+  it('accepts reasoning_effort as an alias for reasoningEffort and rejects conflicting duplicates', async () => {
+    const test = fixture(`
+      return await agent(args.prompt, { provider: 'openai', model: 'small', reasoning_effort: 'high' })
+    `)
+    await expect(runWorkflowGuest(test.host)).resolves.toEqual({ value: 'answer this', stopReason: 'completed', agentsStarted: 1 })
+    expect(test.requests).toEqual([{ prompt: 'answer this', provider: 'openai', model: 'small', reasoningEffort: 'high' }])
+
+    const conflict = await runWorkflowGuest(fixture(
+      'return await agent("x", { reasoningEffort: "low", reasoning_effort: "high" })',
+    ).host)
+    expect(conflict.stopReason).toBe('error')
+    expect(conflict.error).toContain('cannot specify both "reasoningEffort" and "reasoning_effort"')
+    expect(conflict.errorCode).toBe('INVALID_ARGUMENT')
+
+    const nonString = await runWorkflowGuest(fixture('return await agent("x", { reasoning_effort: 1 })').host)
+    expect(nonString.stopReason).toBe('error')
+    expect(nonString.error).toContain('option "reasoning_effort" must be a string')
+    expect(nonString.errorCode).toBe('INVALID_ARGUMENT')
+
+    const unknown = await runWorkflowGuest(fixture('return await agent("x", { unknown: true })').host)
+    expect(unknown.stopReason).toBe('error')
+    expect(unknown.error).toContain('valid options: label, phase, schema, provider, model, reasoningEffort, subagentProvider')
+    expect(unknown.errorCode).toBe('UNSUPPORTED_OPTION')
+  })
+
   it('keeps combinator functions inside the VM and maps ordinary stage failures to null', async () => {
     const { host } = fixture(`
       const first = await parallel([() => agent('a'), () => { throw new Error('ordinary') }, () => { throw { fatal: true } }])

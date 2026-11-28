@@ -202,7 +202,7 @@ describe('list_subagent_models', () => {
       name: 'list_subagent_models', arguments: {}, agent: modelSelectionSetupAgent(ctx),
     })
     expect(result.isError).toBe(false)
-    expect(text(result)).toBe('alpha — ALPHA API')
+    expect(text(result)).toBe('alpha — ALPHA API (no advertised models)')
   })
 
   it('stays registered without the LLM service and rejects discovery calls', async () => {
@@ -225,7 +225,7 @@ describe('list_subagent_models', () => {
     expect(result.error?.info).toEqual({ name: 'ToolContextUnavailableError', code: 'TOOL_CONTEXT_UNAVAILABLE' })
   })
 
-  it('lists registered providers and follows live registration changes', async () => {
+  it('lists registered providers and routes in one shot and follows live registration changes', async () => {
     const ctx = await setupListTool()
     const empty = await call(ctx, {})
     expect(empty.isError).toBe(false)
@@ -234,11 +234,11 @@ describe('list_subagent_models', () => {
     const registration = ctx.llm.registerAdapter(['alpha'], new CatalogAdapter())
     const providers = await call(ctx, {})
     expect(providers.isError).toBe(false)
-    expect(text(providers)).toBe('alpha — ALPHA API')
+    expect(text(providers)).toBe('alpha/fast — Fast [low, high (default)]\nalpha/plain — Plain')
 
     registration.replace(['beta'])
     const changed = await call(ctx, {})
-    expect(text(changed)).toBe('beta — BETA API')
+    expect(text(changed)).toBe('beta/fast — Fast [low, high (default)]\nbeta/plain — Plain')
 
     await toolFibers.get(ctx)!.dispose()
     expect(ctx.tools.get('list_subagent_models')).toBeUndefined()
@@ -256,7 +256,7 @@ describe('list_subagent_models', () => {
     const ctx = await setupAllowedListTool()
     ctx.llm.registerAdapter(['alpha', 'beta'], new CatalogAdapter())
 
-    expect(text(await call(ctx, {}))).toBe('alpha — ALPHA API')
+    expect(text(await call(ctx, {}))).toBe('alpha/fast — Fast [low, high (default)]')
     expect(text(await call(ctx, { provider: 'alpha' }))).toBe('alpha/fast — Fast: Focused work.')
     expect(text(await call(ctx, { provider: 'alpha', model: 'unlisted' })))
       .toContain('alpha/unlisted — Fast')
@@ -421,5 +421,77 @@ describe('list_subagent_models', () => {
     expect(result.isError).toBe(true)
     expect(text(result)).toContain('available providers: (none)')
     expect(result.error?.info).toEqual({ name: 'SubagentError', code: 'LLM_PROVIDER_NOT_FOUND' })
+  })
+
+  it('falls back to providers when more than 25 routes are authorized unless all is true', async () => {
+    const routes = Array.from({ length: 26 }, (_, index) => ({ provider: 'alpha', model: `model-${index}` }))
+    const ctx = await setupListTool(routes)
+    class LargeCatalogAdapter extends LlmAdapter {
+      override providerInfo(provider: string) { return { id: provider, name: 'ALPHA API' } }
+      override listModels(provider: string): Promise<readonly LlmModelInfo[]> {
+        return Promise.resolve(routes.map(route => ({ provider, id: route.model, name: `Model ${route.model}` })))
+      }
+      override resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
+        return Promise.resolve({
+          provider,
+          id: model,
+          name: `Model ${model}`,
+          reasoning: {
+            efforts: [{ id: brandString<ReasoningEffortId>('high'), name: 'High' }],
+            defaultEffort: brandString<ReasoningEffortId>('high'),
+          },
+        })
+      }
+      stream(): AsyncIterable<StreamChunk> {
+        return (async function* () { yield { type: 'finish' as const, reason: { kind: 'stop' as const } } })()
+      }
+    }
+    ctx.llm.registerAdapter(['alpha'], new LargeCatalogAdapter())
+
+    const summary = await call(ctx, {})
+    expect(summary.isError).toBe(false)
+    expect(text(summary)).toBe('alpha — ALPHA API')
+
+    const full = await call(ctx, { all: true })
+    expect(full.isError).toBe(false)
+    const lines = text(full).split('\n')
+    expect(lines).toHaveLength(26)
+    expect(lines[0]).toBe('alpha/model-0 — Model model-0 [high (default)]')
+    expect(lines[25]).toBe('alpha/model-25 — Model model-25 [high (default)]')
+  })
+
+  it('returns the single parent route with efforts on empty args when Host selection is disabled', async () => {
+    const ctx = await setup({
+      provider: 'mock',
+      withModelSelection: true,
+      hostSelectionEnabled: false,
+      parentAgentOptions: { provider: 'alpha', model: 'unlisted' },
+    })
+    const adapter = new CatalogAdapter(true)
+    const listModels = vi.spyOn(adapter, 'listModels')
+    ctx.llm.registerAdapter(['alpha'], adapter)
+    const result = await executeToolFixture(ctx, {
+      signal: testToolSignal,
+      callId: brandString<ToolCallId>('parent-only-single-shot'),
+      name: 'list_subagent_models',
+      arguments: {},
+      agent: modelSelectionSetupAgent(ctx),
+    })
+    expect(result.isError).toBe(false)
+    expect(text(result)).toBe('alpha/unlisted — Fast [low, high (default)]')
+    expect(listModels).not.toHaveBeenCalled()
+  })
+
+  it('keeps single-shot listing usable when resolveModel fails for an individual model', async () => {
+    const ctx = await setupListTool([
+      { provider: 'alpha', model: 'fast' },
+      { provider: 'alpha', model: 'plain' },
+    ])
+    const adapter = new CatalogAdapter()
+    vi.spyOn(adapter, 'resolveModel').mockRejectedValue(new Error('lookup unavailable'))
+    ctx.llm.registerAdapter(['alpha'], adapter)
+    const result = await call(ctx, {})
+    expect(result.isError).toBe(false)
+    expect(text(result)).toBe('alpha/fast — Fast\nalpha/plain — Plain')
   })
 })
