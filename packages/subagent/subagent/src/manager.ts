@@ -775,11 +775,11 @@ export class SubagentManager {
       // Lifecycle disposal keeps pending input for normal Agents; a maintenance
       // restoration starts with an empty inbox and must discard any stray input
       // that reached it before releasing.
-      let cancelError: unknown
+      let cancelError: Error | undefined
       try {
         agent.cancel({ kind: 'disposed' })
       } catch (error: unknown) {
-        cancelError = error
+        cancelError = error instanceof Error ? error : new Error(String(error))
       }
       await this.finishDisposal(activation, false)
       if (cancelError !== undefined) throw cancelError

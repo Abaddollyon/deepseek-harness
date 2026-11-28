@@ -209,7 +209,9 @@ export interface EscalationRequest {
  */
 export async function approveEscalation<A, C>(request: EscalationRequest, approval: EscalationApproval<A, C>): Promise<SandboxMode> {
   const { requestedMode: mode, effectiveMode, justification, subject } = request
-  if (mode === effectiveMode || (Object.hasOwn(WIDER_MODES, mode) && (WIDER_MODES[mode] ?? []).includes(effectiveMode))) return effectiveMode
+  if (mode === effectiveMode || (Object.hasOwn(WIDER_MODES, mode) && (WIDER_MODES[mode] ?? []).includes(effectiveMode))) {
+    return effectiveMode
+  }
   // Widening is an EXECUTION check against the call's effective mode —
   // deliberately not a schema constraint (the enum is the closed target
   // vocabulary; the effective mode is per-call truth).

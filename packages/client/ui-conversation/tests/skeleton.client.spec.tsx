@@ -218,7 +218,11 @@ function mount(
   const frameOwners: HeroFrameOwnerProps[] = []
   let actionsOwner: ConversationViewActionsOwnerProps | undefined
   const setPinned = vi.fn<(id: string, pinned: boolean) => void>()
-  const renderSlot = ((key: string, owner: object, opts?: { only?: string; fallback?: ReactNode; entryKey?: string; children?: ReactNode }) => {
+  const renderSlot = ((
+    key: string,
+    owner: object,
+    opts?: { only?: string; fallback?: ReactNode; entryKey?: string; children?: ReactNode },
+  ) => {
     slotCalls.push(key)
     if (key === 'conversation.aside' || key === 'conversation.landing') {
       extensionOwners.push({ key, owner, entryKey: opts?.entryKey })

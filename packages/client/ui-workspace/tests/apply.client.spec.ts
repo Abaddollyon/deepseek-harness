@@ -903,7 +903,7 @@ describe('ui-workspace apply', () => {
     // A new Workspace on another host still titled after its folder takes a title naming the host.
     const remote = { workspaceId: 'remote', path: '/srv/app', agentPreset: 'host-x', title: 'app' }
     b.create.mockResolvedValue(remote as never)
-    b.rename.mockResolvedValueOnce({ ...remote, title: 'app · x (SSH)' } as never)
+    b.rename.mockResolvedValueOnce({ ...remote, title: 'app · x (SSH)' })
     await expect(picker.createWorkspace({ path: '/srv/app/', agentPreset: 'host-x', host: 'x (SSH)' }))
       .resolves.toMatchObject({ title: 'app · x (SSH)' })
     expect(b.create).toHaveBeenLastCalledWith({ path: '/srv/app/', agentPreset: 'host-x' })

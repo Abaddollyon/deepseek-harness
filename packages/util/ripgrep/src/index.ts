@@ -1,4 +1,7 @@
-/** Packaged ripgrep resolution and subprocess execution, independent of tool or Remote consumers; an execution world may name its own executable. */
+/**
+ * Packaged ripgrep resolution and subprocess execution, independent of tool or Remote consumers;
+ * an execution world may name its own executable.
+ */
 import { existsSync } from 'node:fs'
 import { join, parse } from 'node:path'
 import type { SubprocessHandle, SubprocessOutcome, SubprocessRuntime, SubprocessSpawnSpec } from '@deepseek-ai/dsh-subprocess'

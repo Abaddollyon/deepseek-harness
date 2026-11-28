@@ -196,7 +196,7 @@ describe('dsh-tool-subagent', () => {
   it('rejects a blank description at load and on direct apply()', async () => {
     await expect(setup({ provider: 'mock', description: '' })).rejects.toThrow()
     const ctx = await projectedContext()
-    expect(() => tool.apply(ctx, { provider: 'unused', maxDepth: 'provider-managed', description: '   ' }))
+    expect(() => { tool.apply(ctx, { provider: 'unused', maxDepth: 'provider-managed', description: '   ' }) })
       .toThrow('`description` is configured but blank')
   })
 
