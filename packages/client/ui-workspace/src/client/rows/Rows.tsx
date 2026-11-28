@@ -9,17 +9,17 @@
  * `sidebar.workspaces.session.row.action` list. Session and Workspace
  * hover cards are suppressed while their menu is open.
  */
-import { useEffect, useRef } from 'react'
+import { useEffect, useId, useRef } from 'react'
 import clsx from 'clsx'
-import type { PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots'
+import type { PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots/client'
 import {
   HoverCard, IconArchiveOutlineRegular, MarqueeText,
   IconFolderCloseRegular, IconFolderOpenRegular,
   IconNewChatOutlineRegular, IconPinFillRegular,
   IconTriangleRightFillRegular, IconUnarchiveOutlineRegular, relativeTime, StateDot, Tooltip, useHoverMarquee, useRowDragPreview,
-} from '@deepseek-ai/dsh-client-ui-primitives'
+} from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { ShortcutCatalogEntry } from '@deepseek-ai/dsh-client-shortcuts/client'
-import type { StateDotState } from '@deepseek-ai/dsh-client-ui-primitives'
+import type { StateDotState } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { abbreviateHomePath } from '@deepseek-ai/dsh-util-workspace-path'
 import type { WorkspaceId } from '@deepseek-ai/dsh-api-workspace-controller/client'
 import type { SessionDragType, WorkspaceBrowserProps } from '../contract/slots.ts'
@@ -82,11 +82,10 @@ function createdLabel(createdAt: number, t: RowTranslate): string {
   return t('hover.created', { time: `${date} ${pad2(d.getHours())}:${pad2(d.getMinutes())}` })
 }
 
-/** Hover-card body: workspace title, display directory paths, absolute creation time. */
-function WorkspaceHoverContent({ label, cwd, additionalPaths, createdAt, t }: {
+/** Hover-card body: workspace title, display directory path, absolute creation time. */
+function WorkspaceHoverContent({ label, cwd, createdAt, t }: {
   label: string
   cwd: string | undefined
-  additionalPaths: readonly string[]
   createdAt: number
   t: RowTranslate
 }) {
@@ -94,19 +93,7 @@ function WorkspaceHoverContent({ label, cwd, additionalPaths, createdAt, t }: {
     <div className={css.hoverContent}>
       <div className={css.hoverTitle}>{label}</div>
       <div className={css.hoverPath}>{cwd}</div>
-      <AdditionalFolders paths={additionalPaths} t={t} />
       <div className={css.hoverTime}>{createdLabel(createdAt, t)}</div>
-    </div>
-  )
-}
-
-/** Hover-card section listing additional directories; renders nothing without any. */
-function AdditionalFolders({ paths, t }: { paths: readonly string[]; t: RowTranslate }) {
-  if (paths.length === 0) return null
-  return (
-    <div className={css.hoverPath}>
-      <div>{t('hover.additionalFolders')}</div>
-      {paths.map(path => <div key={path}>{path}</div>)}
     </div>
   )
 }
@@ -151,14 +138,12 @@ type ProjectRowItemProps = {
   containsCurrentDescendant?: boolean
   onToggle: () => void
   onCreate: (workspaceId: WorkspaceId) => void
-  /** Start a Session without a Workspace from the ungrouped (Chats) bucket; absent offers no button there. */
-  onCreateLoose?: (() => void) | undefined
   /** Present only for real Workspace rows in the grouped view. */
   drag?: WorkspaceRowDragProps | undefined
   /** Host account home; POSIX home-rooted hover paths display as `~`. */
   home?: string | undefined
   t: RowTranslate
-} & Pick<WorkspaceBrowserProps, 'useWorkspaceAccess' | 'useRemoteAccess' | 'renderFactorySlot' | 'useContextMenuTarget' | 'useContextMenu'>
+} & Pick<WorkspaceBrowserProps, 'useWorkspaceAccess' | 'renderFactorySlot' | 'useContextMenuOpener' | 'useContextMenu'>
 
 /** The header actions one row offers; an absent create offers no New Session button. */
 interface ProjectRowActions {
@@ -169,10 +154,8 @@ interface ProjectRowActions {
 /**
  * Project (workspace) header row: folder + title;
  * hover reveals the chevron and, on a real Workspace, the create button;
- * dwelling on a real Workspace shows its hover card. The ungrouped bucket has
- * no card; its create button starts a Session without a Workspace and asks
- * the global `session/create` resource. A Workspace on another execution host
- * shows that host's name as a badge, which the row actions replace on hover.
+ * dwelling on a real Workspace shows its hover card. The ungrouped bucket
+ * has neither, because it has no backing Workspace to start a Session in.
  * `containsCurrent` arrives on the node (derivation fact, no renderer scan).
  * Create and drag follow the Workspace access snapshot. Menu providers own
  * their access checks; the ungrouped bucket has no Workspace menu.
@@ -180,7 +163,6 @@ interface ProjectRowActions {
  * @param props.containsCurrentDescendant - highlight an ancestor even when its subtree is collapsed.
  * @param props.onToggle - expand/collapse the group.
  * @param props.onCreate - start a frontend Session inside the given Workspace.
- * @param props.onCreateLoose - start a Session without a Workspace from the ungrouped bucket.
  * @param props.drag - optional workspace-row drag wiring.
  * @param props.home - host account home for POSIX hover-path abbreviation.
  * @param props.t - the browser root's locale seat.
@@ -193,11 +175,9 @@ export function ProjectRowItem(props: ProjectRowItemProps) {
     : <WorkspaceProjectRow {...props} workspaceId={workspaceId} />
 }
 
-/** The ungrouped bucket's header: no Workspace resource, so starting a Session there asks the global resource. */
+/** The ungrouped bucket's header: no backing Workspace to start a Session in or reorder. */
 function UngroupedProjectRow(props: ProjectRowItemProps) {
-  const allowed = props.useRemoteAccess('session/create')
-  const createLoose = props.onCreateLoose
-  return <ProjectRow {...props} actions={{ create: allowed && createLoose !== undefined ? createLoose : undefined, reorder: false }} />
+  return <ProjectRow {...props} actions={{ reorder: false }} />
 }
 
 /** A real Workspace's header: every action asks that Workspace's resource. */
@@ -213,8 +193,8 @@ function WorkspaceProjectRow({ workspaceId, ...props }: ProjectRowItemProps & { 
 
 function ProjectRow({
   group, containsCurrentDescendant = false, onToggle, drag: offeredDrag, home, newShortcut, t, actions,
-  renderFactorySlot, useContextMenuTarget, useContextMenu,
-}: Omit<ProjectRowItemProps, 'onCreate' | 'onCreateLoose'> & { actions: ProjectRowActions }) {
+  renderFactorySlot, useContextMenuOpener, useContextMenu,
+}: Omit<ProjectRowItemProps, 'onCreate'> & { actions: ProjectRowActions }) {
   const { getTriggerProps } = useContextMenu()
   const drag = actions.reorder ? offeredDrag : undefined
   const create = actions.create
@@ -222,7 +202,10 @@ function ProjectRow({
   // The ungrouped bucket has no workspace title: its label is dictionary copy.
   const label = row.workspaceId === undefined ? t('group.ungrouped') : row.label
   const active = containsCurrentDescendant || (group.expanded && group.containsCurrent)
-  const menuOpen = useContextMenuTarget(target => target?.kind === 'workspace' && target.value.workspaceId === row.workspaceId)
+  // The row's gesture and its button share one opener id, so a menu for the
+  // same Workspace opened elsewhere leaves this row unchanged.
+  const menuOpener = useId()
+  const menuOpen = useContextMenuOpener(opener => opener === menuOpener)
   const dragPreview = useRowDragPreview(css.dragPreview as string, DRAG_PREVIEW_PROPERTIES)
   const workspaceMenuTarget = row.workspaceId !== undefined && row.cwd !== undefined
     ? { workspaceId: row.workspaceId, path: row.cwd } : undefined
@@ -233,7 +216,9 @@ function ProjectRow({
       role="treeitem"
       aria-expanded={row.expanded}
       onClick={onToggle}
-      {...getTriggerProps(workspaceMenuTarget === undefined ? undefined : { kind: 'workspace', value: { ...workspaceMenuTarget, displayTitle: label } })}
+      {...getTriggerProps(workspaceMenuTarget === undefined
+        ? undefined
+        : { kind: 'workspace', value: { ...workspaceMenuTarget, displayTitle: label } }, undefined, menuOpener)}
       draggable={drag !== undefined}
       onDragStart={drag === undefined
         ? undefined
@@ -254,13 +239,13 @@ function ProjectRow({
       <span className={css.projectText}>
         <span className={css.title}>{label}</span>
       </span>
-      {row.host !== undefined && <span className={css.hostBadge}>{row.host}</span>}
       <span className={css.rowActions}>
         {workspaceMenuTarget !== undefined && (
           renderFactorySlot('contextMenu.button', {
             target: { kind: 'workspace', value: { ...workspaceMenuTarget, displayTitle: label } },
             label: t('actions.workspace.aria', { name: label }),
-            className: css.iconButton,
+            size: 'row',
+            opener: menuOpener,
           })
         )}
         {create !== undefined && (
@@ -287,7 +272,6 @@ function ProjectRow({
       content={<WorkspaceHoverContent
         label={row.label}
         cwd={row.cwd === undefined ? undefined : abbreviateHomePath(row.cwd, home)}
-        additionalPaths={(row.additionalPaths ?? []).map(path => abbreviateHomePath(path, home))}
         createdAt={row.createdAt}
         t={t}
       />}
@@ -418,7 +402,6 @@ function SessionHoverContent({ node, cwd, now, renderSlot, t }: {
       {/* Same placeholder rule as the row's trailing cell: no timestamp
           before the first prompt. */}
       {!node.blank && <div className={css.hoverTime}>{hoverTimeLabel(node.updatedAt, now, t)}</div>}
-      <AdditionalFolders paths={node.additionalPaths ?? []} t={t} />
       {renderSlot('sidebar.session.row.hover', { sessionId: node.id })}
       {statuses.map(status => (
         <div className={css.hoverStatus} key={status.label}>
@@ -534,12 +517,12 @@ export function SearchResultItem({
  * @returns the session row.
  */
 export function SessionNodeItem({
-  node, currentId, now, onOpen, onRenameRequest, renderSlot, renderFactorySlot, useContextMenuTarget,
+  node, currentId, now, onOpen, onRenameRequest, renderSlot, renderFactorySlot, useContextMenuOpener,
   useContextMenu, onReveal, drag, home, useSessionAccess, t,
 }: {
   useContextMenu: WorkspaceBrowserProps['useContextMenu']
   renderFactorySlot: WorkspaceBrowserProps['renderFactorySlot']
-  useContextMenuTarget: WorkspaceBrowserProps['useContextMenuTarget']
+  useContextMenuOpener: WorkspaceBrowserProps['useContextMenuOpener']
   node: SessionNode
   currentId: string | undefined
   now: number
@@ -573,7 +556,10 @@ export function SessionNodeItem({
   const reorderable = useSessionAccess(node.id, 'workspace/insertSessionBefore')
   const draggable = !row.blank && !row.archived
   const reorderDraggable = draggable && drag !== undefined && reorderable
-  const menuOpen = useContextMenuTarget(target => target?.kind === 'session' && target.value.sessionId === node.id)
+  // The row's gesture and its button share one opener id, so the conversation
+  // title's menu for the same Session leaves this row unchanged.
+  const menuOpener = useId()
+  const menuOpen = useContextMenuOpener(opener => opener === menuOpener)
   const dragPreview = useRowDragPreview(css.dragPreview as string, DRAG_PREVIEW_PROPERTIES)
   const rowRef = useRef<HTMLDivElement>(null)
   const titleRef = useRef<HTMLSpanElement>(null)
@@ -608,7 +594,7 @@ export function SessionNodeItem({
         if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
         event.preventDefault()
         onOpen(node.id)
-      } })}
+      } }, menuOpener)}
       onPointerEnter={marquee.onPointerEnter}
       onPointerLeave={marquee.onPointerLeave}
       draggable={draggable}
@@ -692,7 +678,8 @@ export function SessionNodeItem({
           {renderFactorySlot('contextMenu.button', {
             target: { kind: 'session', value: { sessionId: node.id, displayTitle: row.title } },
             label: t('actions.session.aria', { name: title }),
-            className: css.iconButton,
+            size: 'row',
+            opener: menuOpener,
           })}
           <span className={css.rowQuickActions}>
             {renderSlot('sidebar.workspaces.session.row.action', { sessionId: node.id, displayTitle: row.title })}

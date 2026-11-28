@@ -1,17 +1,15 @@
 import { afterEach, describe, expect, it } from 'vitest'
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 import { createScope } from '@deepseek-ai/dsh-scope'
-import AgentRegistry, { assembleContextFor, type Agent } from '@deepseek-ai/dsh-agent'
+import AgentRegistry, { assembleContextFor } from '@deepseek-ai/dsh-agent'
 import { entryListProblem } from '../src/index.ts'
 import { currentKey, harness, declare, contribution, agentOn, liveRegistries, plugin } from './harness.ts'
 import { omitsGeneratedPage } from '../../../settings/settings/tests/live-config.ts'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import AgentPresets from '../src/index.ts'
-import type { Context } from '@deepseek-ai/cordis'
-import { SessionId } from '@deepseek-ai/dsh-session'
+import { Context } from '@deepseek-ai/cordis'
+import SessionStore, { type SessionId } from '@deepseek-ai/dsh-session'
+import { brandString } from '@deepseek-ai/dsh-brand'
 
 const contexts: Context[] = []
 afterEach(async () => { for (const ctx of contexts.splice(0)) await ctx.fiber.dispose() })
@@ -29,10 +27,10 @@ describe('declarative preset revisions', () => {
     expect(ctx.agentPresets.inspectCompositions(ctx)).toEqual([])
     expect(ctx.agentPresets.inspectCompositions(first.ctx).map(row => row.id)).toEqual(['standard'])
     expect(ctx.agentPresets.inspectCompositions(second.ctx).map(row => row.id)).toEqual(['minimal'])
-    expect(ctx.tools.schemas(first).map(row => row.name)).toEqual(['standard'])
-    expect(ctx.tools.schemas(second).map(row => row.name)).toEqual(['minimal'])
-    expect(ctx.tools.schemas(third).map(row => row.name)).toEqual(['standard'])
-    expect(ctx.tools.schemas()).toEqual([])
+    expect(ctx.tools.getAll(first).map(row => row.name)).toEqual(['standard'])
+    expect(ctx.tools.getAll(second).map(row => row.name)).toEqual(['minimal'])
+    expect(ctx.tools.getAll(third).map(row => row.name)).toEqual(['standard'])
+    expect(ctx.tools.getAll()).toEqual([])
     const prompt = await ctx.systemPrompt.assemble(assembleContextFor(first))
     expect(prompt.sections.map(row => row.name)).toContain('preset:standard')
     expect(prompt.sections.map(row => row.name)).not.toContain('preset:minimal')
@@ -56,7 +54,7 @@ describe('declarative preset revisions', () => {
     await child.dispose()
     expect(ctx.agentPresets.inspectCompositions()).toHaveLength(1)
     const fresh = await agentOn(ctx, 'fresh')
-    expect(ctx.tools.schemas(fresh).map(row => row.name)).toEqual(['replacement'])
+    expect(ctx.tools.getAll(fresh).map(row => row.name)).toEqual(['replacement'])
   })
 
   it('removes definitions without revoking live bindings', async () => {
@@ -117,62 +115,11 @@ describe('declarative preset revisions', () => {
     await expect(ctx.agentPresets.select(agent, 'standard')).rejects.toThrow('already started')
   })
 
-  it('selects a preset owning its filesystem only when the cwd exists in that world', async () => {
-    const ctx = await setup()
-    await declare(ctx, contribution('standard'))
-    await declare(ctx, { id: 'remote', plugins: [{ name: 'cordis:group', group: true, isolate: { fs: true },
-      config: [{ name: plugin('world-fs'), config: { directories: ['/srv/app'] } }] }] })
-    const sessionIn = async (id: string, cwd: string) => (await ctx.agents.create({
-      sessionId: SessionId(id), meta: { cwd },
-      setup: async (agentCtx: Context) => { await ctx.agentPresets.mount(agentCtx) },
-    })).agent
-    await expect(ctx.agentPresets.select(await sessionIn('local-cwd', '/home/me/app'), 'remote'))
-      .rejects.toMatchObject({ code: 'agent-preset/invalid' })
-    expect(await ctx.agentPresets.select(await sessionIn('remote-cwd', '/srv/app'), 'remote')).toBe('remote')
-  })
-
-  it('checks every root in the world a switch enters, the Host included, and refuses an unavailable world', async () => {
-    const ctx = await setup()
-    await declare(ctx, contribution('standard'))
-    await declare(ctx, contribution('minimal'))
-    await declare(ctx, { id: 'remote', plugins: [{ name: 'cordis:group', group: true, isolate: { fs: true },
-      config: [{ name: plugin('world-fs'), config: { directories: ['/srv/app', '/srv/lib'], failing: ['/srv/flaky'] } }] }] })
-    // The world is declared by isolation alone, in a nested group too, and survives a failed provider row.
-    await declare(ctx, { id: 'offline', plugins: [{ name: 'cordis:group', group: true, config: [{ name: 'cordis:group', group: true,
-      isolate: { subprocess: true }, config: [{ name: plugin('contribute'), config: { tool: 'offline' } }, { name: plugin('throws') }] }] }] })
-    await declare(ctx, { id: 'malformed', plugins: [{ name: 'cordis:group', group: true, config: {} }] })
-    expect(['standard', 'remote', 'offline', 'malformed', 'absent'].map(id => ctx.agentPresets.ownsWorld(id)))
-      .toEqual([false, true, true, false, false])
-    const host = mkdtempSync(join(tmpdir(), 'dsh-preset-world-'))
-    try {
-      const sessionIn = async (id: string, presetId: string, cwd: string, additionalPaths?: string[]) => (await ctx.agents.create({
-        sessionId: SessionId(id), meta: { cwd, ...additionalPaths === undefined ? {} : { additionalPaths } },
-        setup: async (agentCtx: Context) => { await ctx.agentPresets.mount(agentCtx, presetId) },
-      })).agent
-      await expect(ctx.agentPresets.select(await sessionIn('remote-extra', 'standard', '/srv/app', ['/srv/missing']), 'remote'))
-        .rejects.toThrow('"/srv/missing" is not a directory')
-      expect(await ctx.agentPresets.select(await sessionIn('remote-roots', 'standard', '/srv/app', ['/srv/lib']), 'remote')).toBe('remote')
-      await expect(ctx.agentPresets.select(await sessionIn('remote-flaky', 'standard', '/srv/flaky'), 'remote'))
-        .rejects.toThrow('cannot inspect "/srv/flaky" in agent preset "remote": Error: host unreachable')
-      expect(await ctx.agentPresets.select(await agentOn(ctx, 'no-cwd'), 'remote')).toBe('remote')
-      // Leaving a world checks the Host; a switch inside one world needs no check.
-      await expect(ctx.agentPresets.select(await sessionIn('to-host', 'remote', '/srv/app'), 'standard'))
-        .rejects.toThrow('"/srv/app" is not a directory')
-      expect(await ctx.agentPresets.select(await sessionIn('host-ok', 'remote', host), 'standard')).toBe('standard')
-      expect(await ctx.agentPresets.select(await sessionIn('host-host', 'standard', '/not/on/host'), 'minimal')).toBe('minimal')
-      await expect(ctx.agentPresets.select(await sessionIn('to-offline', 'standard', host), 'offline'))
-        .rejects.toThrow('execution world of agent preset "offline" is not available')
-    } finally {
-      rmSync(host, { recursive: true, force: true })
-    }
-  })
-
   it('inventories active and disabled child entries and declared display metadata', async () => {
     const ctx = await setup()
-    await declare(ctx, { ...contribution('standard'), name: 'Standard', description: 'General', order: 2, defaults: { permission: 'auto' } })
+    await declare(ctx, { ...contribution('standard'), name: 'Standard', description: 'General', order: 2 })
     await declare(ctx, { id: 'empty', order: 1, plugins: [{ name: 'missing', disabled: true }] })
     expect((await ctx.agentPresets.list()).map(row => row.id)).toEqual(['empty', 'standard'])
-    expect(await ctx.agentPresets.resolve('standard')).toEqual({ id: 'standard', defaults: { permission: 'auto' } })
     expect(await ctx.agentPresets.compositionInventory()).toEqual(expect.arrayContaining([
       expect.objectContaining({ id: 'standard', name: 'Standard', isDefault: true, rows: expect.any(Array) as unknown[] }),
       expect.objectContaining({ id: 'empty', rows: [expect.objectContaining({ moduleName: 'missing', enabled: false })] }),
@@ -274,52 +221,6 @@ it('allows an isolated service and resolves it through the Agent composition', a
   expect(ctx.agentPresets.serviceFor({ ctx: scope.ctx }, 'loader')).toBeUndefined()
 })
 
-it('resolves an isolated service through a preset revision before any Agent joins it', async () => {
-  const ctx = await setup()
-  await declare(ctx, { id: 'remote', plugins: [{ name: 'cordis:group', group: true,
-    isolate: { fixtureService: true }, config: [{ name: plugin('global-service'), config: { service: 'fixtureService', label: 'remote' } }] }] })
-  await declare(ctx, contribution('standard'))
-  const service = 'fixtureService' as string & keyof Context
-  expect(ctx.agentPresets.serviceForPreset('remote', service)).toEqual({ label: 'remote' })
-  expect(ctx.agentPresets.serviceForPreset('standard', service)).toBeUndefined()
-  expect(ctx.agentPresets.serviceForPreset('missing', service)).toBeUndefined()
-})
-
-it('publishes an execution world\'s filesystem at mount and leaves connecting to the first operation', async () => {
-  const ctx = await setup()
-  await declare(ctx, { id: 'host-idle', name: 'idle (SSH)', plugins: [{ name: 'cordis:group', group: true, isolate: { link: true, fs: true },
-    config: [{ name: plugin('lazy-link') }, { name: plugin('link-fs') }] }] })
-  const link = ctx.agentPresets.serviceForPreset('host-idle', 'link' as string & keyof Context)
-  expect(await ctx.agentPresets.list()).toEqual([{ id: 'host-idle', name: 'idle (SSH)' }])
-  expect(ctx.agentPresets.ownsWorld('host-idle')).toBe(true)
-  const fs = ctx.agentPresets.serviceForPreset('host-idle', 'fs')
-  expect(fs).toBeDefined()
-  expect(link).toMatchObject({ connects: 0 })
-  expect(await fs!.stat(await fs!.resolve('/srv/app'))).toEqual({ type: 'directory' })
-  expect(link).toMatchObject({ connects: 1 })
-})
-
-it('selects the working-directory filesystem of the execution world an Agent\'s preset owns', async () => {
-  const ctx = await setup()
-  await declare(ctx, contribution('standard'))
-  await declare(ctx, { id: 'remote', plugins: [{ name: 'cordis:group', group: true, isolate: { fs: true },
-    config: [{ name: plugin('world-fs'), config: { directories: ['/srv/app'] } }] }] })
-  await declare(ctx, { id: 'offline', plugins: [{ name: 'cordis:group', group: true, isolate: { subprocess: true },
-    config: [{ name: plugin('contribute'), config: { tool: 'offline' } }] }] })
-  const agentIn = async (id: string, presetId: string) => (await ctx.agents.create({
-    sessionId: SessionId(id),
-    setup: async (agentCtx: Context) => { await ctx.agentPresets.mount(agentCtx, presetId) },
-  })).agent
-  const hostFs = {} as Context['fs']
-  const select = (agent: Agent) => ctx.waterfall('working-directory/fs', agent, () => hostFs)
-  const remote = await agentIn('wd-remote', 'remote')
-  expect(select(remote)).toBe(ctx.agentPresets.serviceFor(remote, 'fs'))
-  expect(select(remote)).not.toBe(hostFs)
-  expect(select(await agentIn('wd-host', 'standard'))).toBe(hostFs)
-  const offline = await agentIn('wd-offline', 'offline')
-  expect(() => select(offline)).toThrow('execution world of agent preset "offline" is not available')
-})
-
 it('resolves the saved default over the deployment default, and drops a removed override', async () => {
   const ctx = await harness({ live: true })
   contexts.push(ctx)
@@ -342,6 +243,25 @@ it('ignores a retired modeSelectionEnabled field in the user patch', async () =>
   expect((await ctx.agentPresets.remoteExportList()).presets.find(row => row.id === 'minimal')?.isDefault).toBe(true)
   // Neither read nor rewritten: the raw entry keeps the key it was loaded with.
   expect(live.entry.options.config).toMatchObject({ selectedDefault: 'minimal', modeSelectionEnabled: false })
+})
+
+it('mounts without a default and fails only a caller that names no preset', async () => {
+  const ctx = new Context()
+  contexts.push(ctx)
+  await ctx.plugin(Loader)
+  await ctx.plugin(SessionProjectionRegistry)
+  await ctx.plugin(SessionStore)
+  await ctx.plugin(AgentRegistry)
+  await ctx.plugin(AgentPresets, {})
+
+  expect(ctx.agentPresets.defaultId).toBeUndefined()
+  expect(await ctx.agentPresets.list()).toEqual([])
+  const session = ctx.sessions.create(brandString<SessionId>('no-default'), { meta: { agentPreset: 'recorded' } })
+  expect(ctx.agentPresets.presetForSession(session)).toBe('recorded')
+  for (const request of [() => ctx.agentPresets.resolve(), () => ctx.agentPresets.acquireScope()]) {
+    await expect(request()).rejects.toMatchObject({ code: 'agent-preset/no-default', details: { available: [] } })
+  }
+  await expect(ctx.agentPresets.resolve('named')).rejects.toMatchObject({ code: 'agent-preset/not-found' })
 })
 
 it('keeps its own instance off the generated Settings pages', () => omitsGeneratedPage(async (ctx) => {

@@ -1,5 +1,4 @@
 /** Declarative Agent capability sets, activation and session binding. */
-import { stat } from 'node:fs/promises'
 import type { ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
 import { Context, Service } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
@@ -11,10 +10,8 @@ import type { Session } from '@deepseek-ai/dsh-session'
 // Type-only: the optional `settings` service this registry keeps off the generated pages.
 import type {} from '@deepseek-ai/dsh-settings'
 import type {} from '@deepseek-ai/dsh-tools'
-import type {} from '@deepseek-ai/dsh-fs'
-import type {} from '@deepseek-ai/dsh-working-directory'
 import type { AgentPresetDocument, AgentPresetRoster } from './types.ts'
-import { declaresExecutionWorld, entryListProblem, type PresetDefinition } from './definition.ts'
+import { entryListProblem, type PresetDefinition } from './definition.ts'
 import type { AgentPreset, Config } from './preset.ts'
 import { agentPresetProjectionDefinition } from './session.ts'
 import { auditRows, leakedServices, mountPreset, serviceForMount, type PresetMount } from './mount.ts'
@@ -25,7 +22,6 @@ export { entryListProblem, type PresetDefinition } from './definition.ts'
 export { auditRows, leakedServices, type PresetMount, type RowAudit } from './mount.ts'
 export type { AgentPresetInspection } from './composition-inventory.ts'
 export type { AgentPreset, Config } from './preset.ts'
-export type { AgentPresetDefaults } from './types.ts'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -57,7 +53,7 @@ interface Binding {
 export class AgentPresetRegistry extends TypertRemoteService {
   static inject = ['loader', 'sessionProjections', 'agents']
   static Config = z.object({
-    default: z.string().required(),
+    default: z.string(),
     selectedDefault: z.string().volatile(),
   })
   private agentPresetProjectionHandle!: ProjectionHandle<string | null>
@@ -79,20 +75,21 @@ export class AgentPresetRegistry extends TypertRemoteService {
     ctx.on('session/event', (session, event) => {
       if (event.type === 'agent-preset/selected') ctx.emit('agent-preset/selected', session.id, event.data.agentPreset)
     })
-    // A preset that owns its execution world validates working directories there, never on the Host.
-    ctx.on('working-directory/fs', (agent, next) => {
-      const own = this.serviceFor(agent, 'fs')
-      if (own !== undefined) return own
-      const preset = this.composedPreset(agent.ctx)
-      if (preset !== undefined && this.ownsWorld(preset)) {
-        throw new Error(`The execution world of agent preset "${preset}" is not available`)
-      }
-      return next()
-    })
   }
 
-  /** Default preset for a subsequently created session. */
-  get defaultId(): string { return this.config.selectedDefault.get() ?? this.config.default }
+  /** Default preset for a subsequently created session; undefined when the deployment configures none. */
+  get defaultId(): string | undefined { return this.config.selectedDefault.get() ?? this.config.default }
+
+  /** The requested preset, or the default for a caller that names none. */
+  private requested(id: string | undefined): string {
+    const wanted = id ?? this.defaultId
+    if (wanted === undefined) {
+      throw new RemoteError('agent-preset/no-default', 'No default agent preset is configured. Specify a preset or configure `default`.', {
+        available: [...this.definitions.keys()],
+      })
+    }
+    return wanted
+  }
 
   /**
    * Read the preset recorded for a Session, including selections no longer in the roster.
@@ -211,7 +208,6 @@ export class AgentPresetRegistry extends TypertRemoteService {
         ...(record.config.name === undefined ? {} : { name: record.config.name }),
         ...(record.config.description === undefined ? {} : { description: record.config.description }),
         ...(record.config.order === undefined ? {} : { order: record.config.order }),
-        ...(record.config.defaults === undefined ? {} : { defaults: record.config.defaults }),
         ...(broken === undefined ? {} : { broken }),
       }
     }))
@@ -229,16 +225,16 @@ export class AgentPresetRegistry extends TypertRemoteService {
 
   /** Resolve an identity without starting an Agent.
    * @param id Explicit preset or the current default.
-   * @returns Identity, declared Session defaults, and failure when activation failed.
+   * @returns Current metadata, including failure when activation failed.
+   * @throws RemoteError `agent-preset/no-default` when `id` is omitted and no default is configured.
    */
   async resolve(id?: string): Promise<AgentPreset> {
-    const wanted = id ?? this.defaultId
+    const wanted = this.requested(id)
     const record = this.definitions.get(wanted)
     if (record === undefined) throw new RemoteError('agent-preset/not-found', `Unknown agent preset: ${wanted}`,
       { agentPreset: wanted, available: [...this.definitions.keys()] })
     const broken = await this.diagnostic(record)
-    const { defaults } = record.config
-    return { id: wanted, ...(defaults === undefined ? {} : { defaults }), ...(broken === undefined ? {} : { broken }) }
+    return { id: wanted, ...(broken === undefined ? {} : { broken }) }
   }
 
   /** Read one declaration's child plugin list as YAML, for viewing only.
@@ -261,7 +257,7 @@ export class AgentPresetRegistry extends TypertRemoteService {
   }
 
   private async retain(id?: string): Promise<Generation> {
-    const wanted = id ?? this.defaultId
+    const wanted = this.requested(id)
     while (true) {
       const record = this.definitions.get(wanted)
       if (record === undefined) throw new RemoteError('agent-preset/not-found', `Unknown agent preset: ${wanted}`,
@@ -357,30 +353,6 @@ export class AgentPresetRegistry extends TypertRemoteService {
     return mount === undefined ? undefined : serviceForMount(this.owner, mount, name)
   }
 
-  /** Whether a declared preset runs in its own execution world (for example an SSH host): its
-   * composition isolates the `fs` or `subprocess` service. The answer comes from the declaration,
-   * so it holds while that world's providers are failed, pending or offline; callers that find
-   * such a provider missing refuse instead of using the Host's.
-   * @param id Preset identity.
-   * @returns false for an undeclared id or a preset that runs on the Host.
-   */
-  ownsWorld(id: string): boolean {
-    const record = this.definitions.get(id)
-    return record !== undefined && declaresExecutionWorld(record.config.plugins)
-  }
-
-  /** Read a service supplied inside the current revision of a preset, before any Agent joins it.
-   * Callers use the result for the operation at hand and do not retain it: a later
-   * definition update retires that revision.
-   * @param id Preset identity.
-   * @param name Cordis service name.
-   * @returns The service, or undefined when the preset is unknown, not mounted, or publishes none.
-   */
-  serviceForPreset<K extends string & keyof Context>(id: string, name: K): Context[K] | undefined {
-    const mount = this.definitions.get(id)?.generation?.mount
-    return mount === undefined ? undefined : serviceForMount(this.owner, mount, name)
-  }
-
   /** Rebind a blank Agent; the caller owns the blank-session check.
    * @param ctx Agent context.
    * @param id Requested preset.
@@ -395,10 +367,7 @@ export class AgentPresetRegistry extends TypertRemoteService {
 
   /** Select a preset before a session starts its first turn. A Session whose
    * log records the preset and whose Agent runs its current revision keeps its
-   * composition; nothing is logged or announced. A preset in another execution
-   * world than the Session's current one (an SSH host, or the Host when leaving
-   * one) is accepted only when the Session's cwd and every additional root are
-   * directories in that world.
+   * composition; nothing is logged or announced.
    * @param agent Target Agent.
    * @param agentPreset Requested identity.
    * @returns Committed preset identity.
@@ -413,7 +382,6 @@ export class AgentPresetRegistry extends TypertRemoteService {
       const current = this.definitions.get(agentPreset)?.generation
       if (current !== undefined && this.generationFor(agent.ctx) === current
         && this.agentPresetProjectionHandle.stateOf(agent.session) === agentPreset) return agentPreset
-      await this.assertRootsInWorld(agent, agentPreset)
       const preset = await this.recompose(agent.ctx, agentPreset)
       agent.session.append('agent-preset/selected', { agentPreset: preset.id })
       return preset.id
@@ -422,28 +390,6 @@ export class AgentPresetRegistry extends TypertRemoteService {
     this.switches.set(agent.id, guard)
     try { return await turn } finally {
       if (this.switches.get(agent.id) === guard) this.switches.delete(agent.id)
-    }
-  }
-
-  private async assertRootsInWorld(agent: Agent, agentPreset: string): Promise<void> {
-    await this.resolve(agentPreset)
-    const worldOf = (id: string | undefined) => id !== undefined && this.ownsWorld(id) ? id : undefined
-    const world = worldOf(agentPreset)
-    if (world === worldOf(this.composedPreset(agent.ctx))) return
-    const fs = world === undefined ? undefined : this.serviceForPreset(world, 'fs')
-    const invalid = (reason: string, options?: ErrorOptions) => new RemoteError('agent-preset/invalid', reason, { agentPreset, reason }, options)
-    if (world !== undefined && fs === undefined) throw invalid(`the execution world of agent preset "${agentPreset}" is not available`)
-    const { cwd } = agent.session.header
-    for (const root of [...cwd === undefined ? [] : [cwd], ...agent.session.additionalPaths]) {
-      let directory: boolean
-      try {
-        directory = fs === undefined
-          ? await stat(root).then(info => info.isDirectory(), () => false)
-          : (await fs.stat(await fs.resolve(root)))?.type === 'directory'
-      } catch (error) {
-        throw invalid(`cannot inspect "${root}" in agent preset "${agentPreset}": ${String(error)}`, { cause: error })
-      }
-      if (!directory) throw invalid(`"${root}" is not a directory in the execution world of agent preset "${agentPreset}"`)
     }
   }
 

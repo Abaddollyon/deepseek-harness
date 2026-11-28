@@ -107,9 +107,9 @@ interface Agent {
    * Route identified input to an inbox boundary and optionally wake the driver.
    * Waking input submitted after active cancellation is queued for the next
    * turn and runs when the aborted activity converges to idle; a `disposed`
-   * cancel or one with `wake: false` leaves it parked. A wake submitted while
-   * already idle always opens its turn boundary, even when its message is
-   * cleared before the driver claims ([driver wake convergence](../../agent-loop/src/agent.ts)).
+   * cancel leaves it parked. A wake submitted while already idle always opens
+   * its turn boundary, even when its message is cleared before the driver
+   * claims ([driver wake convergence](../../agent-loop/src/agent.ts)).
    * @param message - identified content and the source that supplied it.
    * @param target - the preferred next-turn or next-step inbox boundary.
    * @param wakeup - whether delivery may wake the driver.
@@ -127,8 +127,7 @@ interface Agent {
    * Submit steering for the nearest step. An idle driver starts a turn;
    * a running driver consumes it at its next step boundary.
    * A rejected step leaves steering parked in the inbox until the next
-   * wake; cancellation without `keepInbox` may discard pending steering,
-   * while lifecycle disposal keeps it for a later lifecycle.
+   * wake; cancellation or disposal may discard pending steering.
    * @param message - identified steering content and the source that supplied it.
    */
   steer(message: UserMessage): void
@@ -138,8 +137,7 @@ interface Agent {
    * driver. A running driver claims it at the nearest later step boundary;
    * idle drivers leave it pending until follow-up or steering
    * wakes them. It may miss a request whose pre-step already claimed its
-   * batch. Cancellation without `keepInbox` may discard pending context,
-   * while lifecycle disposal keeps it for a later lifecycle.
+   * batch. Cancellation or disposal may discard pending context.
    * @param message - identified injected context and the source that supplied it.
    */
   inject(message: UserMessage): void
@@ -217,7 +215,7 @@ interface AgentOptions {
 
 Step preparation requires `provider` and `model` before prompt assembly. The deprecated `agent/request` hook may change request controls but must preserve that route. An explicit `reasoningEffort` seeds the first request on that route; exact-model resolution validates it, while omission allows the adapter default to materialize. When present, `maxTokens` must be a positive safe integer and caps every conversation-model request; omission allows the exact-model adapter default to materialize before the request header, or otherwise leaves provider behavior unchanged. An agent-scoped `deployment:persona-prefix` prompt section may shadow the global default persona.
 
-`AgentLoop` registers `modelSelection` on `ctx.sessionProjections` and exposes selection operations through each `agent.model` instance. `model/selection` records a complete choice without entering model history. A matching request header clears `pending`; the latest request remains `lastUsed`. Adapter-defaulted effort is omitted so later requests resolve the default again. `next` is null only before either a choice or a request is recorded; in that case `AgentOptions` supplies the route. The [Agent model API](../../packages/core/agent/README.md) describes selection precedence and resume policy.
+`AgentLoop` registers `modelSelection` on `ctx.sessionProjections` and exposes selection operations through each `agent.model` instance. The fold includes inherited fork history. `model/selection` records a complete choice without entering model history. A matching request header clears `pending`; the latest request remains `lastUsed`. Adapter-defaulted effort is omitted so later requests resolve the default again. `next` is null only before either a choice or a request is recorded; in that case `AgentOptions` supplies the route. The [Agent model API](../../packages/core/agent/README.md) describes selection precedence and resume policy.
 
 ```ts type-equiv
 /** Agent-owned access to the model choice for future steps. */
@@ -356,13 +354,6 @@ interface CancelOptions {
    * later turn and no canceled inbox splice is logged.
    */
   keepInbox?: boolean | undefined
-  /**
-   * `false` starts no turn behind the cancelled activity: a wake latched behind
-   * it is dropped, and waking input sent before it settles stays queued without
-   * latching one, so `whenIdle()` waits for no new turn. Disposal always
-   * behaves this way. Defaults to `true`.
-   */
-  wake?: boolean | undefined
 }
 ```
 
@@ -619,7 +610,8 @@ async list(): Promise<AgentPreset[]>
 
 /** Resolve an identity without starting an Agent.
  * @param id Explicit preset or the current default.
- * @returns Identity, declared Session defaults, and failure when activation failed.
+ * @returns Current metadata, including failure when activation failed.
+ * @throws RemoteError `agent-preset/no-default` when `id` is omitted and no default is configured.
  */
 async resolve(id?: string): Promise<AgentPreset>
 
@@ -656,24 +648,6 @@ composedPreset(ctx: Context): string | undefined
  */
 serviceFor<K extends string & keyof Context>(agent: { ctx: Context }, name: K): Context[K] | undefined
 
-/** Whether a declared preset runs in its own execution world (for example an SSH host): its
- * composition isolates the `fs` or `subprocess` service. The answer comes from the declaration,
- * so it holds while that world's providers are failed, pending or offline; callers that find
- * such a provider missing refuse instead of using the Host's.
- * @param id Preset identity.
- * @returns false for an undeclared id or a preset that runs on the Host.
- */
-ownsWorld(id: string): boolean
-
-/** Read a service supplied inside the current revision of a preset, before any Agent joins it.
- * Callers use the result for the operation at hand and do not retain it: a later
- * definition update retires that revision.
- * @param id Preset identity.
- * @param name Cordis service name.
- * @returns The service, or undefined when the preset is unknown, not mounted, or publishes none.
- */
-serviceForPreset<K extends string & keyof Context>(id: string, name: K): Context[K] | undefined
-
 /** Rebind a blank Agent; the caller owns the blank-session check.
  * @param ctx Agent context.
  * @param id Requested preset.
@@ -683,10 +657,7 @@ async recompose(ctx: Context, id: string): Promise<AgentPreset>
 
 /** Select a preset before a session starts its first turn. A Session whose
  * log records the preset and whose Agent runs its current revision keeps its
- * composition; nothing is logged or announced. A preset in another execution
- * world than the Session's current one (an SSH host, or the Host when leaving
- * one) is accepted only when the Session's cwd and every additional root are
- * directories in that world.
+ * composition; nothing is logged or announced.
  * @param agent Target Agent.
  * @param agentPreset Requested identity.
  * @returns Committed preset identity.
@@ -977,15 +948,13 @@ Source: [`packages/core/agent/src/runtime-types.ts`](../../packages/core/agent/s
 
 #### `agent/inbox/claimed` — emit
 
-One message left the inbox inside its open turn. If the proposed step is rejected, the claimed message ends here: it is neither discarded nor re-emitted as a user/message, and the turn closes without a step. Lifecycle disposal that aborts the pre-step inserts the unstarted batch again at the front of the lists it came from.
+One message left the inbox inside its open turn. If the proposed step is rejected, the claimed message ends here: it is neither discarded nor re-emitted as a user/message, and the turn closes without a step.
 
 ```ts cordis-catalog
 /**
  * One message left the inbox inside its open turn. If the proposed step
  * is rejected, the claimed message ends here: it is neither discarded nor
  * re-emitted as a user/message, and the turn closes without a step.
- * Lifecycle disposal that aborts the pre-step inserts the unstarted batch
- * again at the front of the lists it came from.
  * @param payload.agent - the agent whose inbox changed.
  * @param payload.message - the claimed message.
  * @param payload.turn - the owning turn.

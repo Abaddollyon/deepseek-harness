@@ -1,7 +1,7 @@
 /** Workspace rename, Manage folders, and removal dialogs, keyed by their captured request. */
 import type { ReactNode } from 'react'
 import { useEffect, useRef, useState } from 'react'
-import { Button, Modal } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, Modal } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { WorkspaceId, WorkspaceView } from '@deepseek-ai/dsh-api-workspace-controller/client'
 import type { DirectoryFlowOwnerProps, WorkspaceActionRequest, WorkspaceBrowserProps } from '../contract/slots.ts'
 import { WorkspaceFoldersDialog } from '../WorkspaceFoldersDialog.tsx'

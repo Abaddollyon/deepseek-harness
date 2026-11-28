@@ -19,6 +19,7 @@ const DEFAULT_JITTER: RetryJitter = 'full'
 const DEFAULT_JITTER_RATIO = 1
 const DEFAULT_RETRYABLE_CODES: readonly BuiltinLlmFailureCode[] = Object.freeze([
   EMPTY_RESPONSE_CODE,
+  'INVALID_TOOL_ARGUMENTS',
   'RATE_LIMIT',
   'SERVER',
   'TIMEOUT',

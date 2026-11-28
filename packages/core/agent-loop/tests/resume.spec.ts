@@ -1,4 +1,4 @@
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { type ToolCallId, createMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { afterEach, describe, expect, it, vi, type MockInstance } from 'vitest'
@@ -8,12 +8,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import LlmRuntime from '@deepseek-ai/dsh-llm'
 import type { ContextFormed } from '@deepseek-ai/dsh-llm'
-import SessionStore, { SessionLogOffset, SessionSeq, Session, type SessionId, TOOL_NOT_STARTED, TOOL_OUTCOME_UNKNOWN } from '@deepseek-ai/dsh-session'
+import SessionStore, { buildForkSeed, interruptedTurnClosers, SessionLogOffset, SessionSeq, Session, type SessionId, TOOL_NOT_STARTED, TOOL_OUTCOME_UNKNOWN } from '@deepseek-ai/dsh-session'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import ToolRuntime from '@deepseek-ai/dsh-tools'
-import { TOOL_SEARCH_NAME } from '@deepseek-ai/dsh-tools/pipeline'
-import type { ToolsConfig } from '@deepseek-ai/dsh-tools'
+import ToolRuntime, { ToolsService } from '@deepseek-ai/dsh-tools'
 import { defineContentToolFixture } from '@deepseek-ai/dsh-tool-testkit'
 import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent'
 import { SessionAlreadyExistsError, type SessionHandle } from '@deepseek-ai/dsh-session-persistence'
@@ -21,7 +19,7 @@ import { SessionAlreadyExistsError, type SessionHandle } from '@deepseek-ai/dsh-
 import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
-import { MockAdapter, textResponse, toolCallResponse } from './mock-adapter.ts'
+import { MockAdapter, textResponse } from './mock-adapter.ts'
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
@@ -32,20 +30,25 @@ declare module '@deepseek-ai/dsh-llm' {
 const dirs: string[] = []
 afterEach(async () => { for (const d of dirs.splice(0)) await rm(d, { recursive: true, force: true }) })
 
-async function persistentHarness(adapter: MockAdapter, toolsConfig: ToolsConfig = {}): Promise<{ ctx: Context; root: string }> {
-  const root = await mkdtemp(join(tmpdir(), 'dsh-resume-'))
-  dirs.push(root)
-  return { ctx: await mountPersistentHarness(root, adapter, undefined, toolsConfig), root }
+/** The text blocks of one message, joined. */
+function text(message: { content: readonly { type: string; text?: string }[] }): string {
+  return message.content.flatMap(block => block.type === 'text' && block.text !== undefined ? [block.text] : []).join('')
 }
 
-async function mountPersistentHarness(root: string, adapter: MockAdapter, compression?: 'none', toolsConfig: ToolsConfig = {}): Promise<Context> {
+async function persistentHarness(adapter: MockAdapter): Promise<{ ctx: Context; root: string }> {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-resume-'))
+  dirs.push(root)
+  return { ctx: await mountPersistentHarness(root, adapter), root }
+}
+
+async function mountPersistentHarness(root: string, adapter: MockAdapter, compression?: 'none'): Promise<Context> {
   const ctx = new Context()
   await ctx.plugin(LlmRuntime)
   await ctx.plugin(SessionStore)
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt)
-  await ctx.plugin(ToolRuntime, toolsConfig)
-  await ctx.plugin(NativeToolExecutor)
+  await ctx.plugin(ToolRuntime)
+  await ctx.plugin(NativeToolRegistry)
   await ctx.plugin(AgentRegistry)
   // The backend mounts BEFORE the loop so root teardown unwinds the loop
   // first: live agents drain their writers into still-open handles.
@@ -195,34 +198,6 @@ describe('the session-persistence Agent Note: AgentLoop factory create/resume', 
     await ctx.fiber.dispose()
   })
 
-  it('a resumed agent keeps the deferred tools its logged request header declared', async () => {
-    const defer = { defer: { include: ['fetch'] } }
-    const fixture = (ctx: Context, name: string) => ctx.tools.register(defineContentToolFixture({
-      name, description: `${name} tool`, parameters: {}, execute: async () => [{ type: 'text', text: 'done' }],
-    }))
-    const { ctx: ctx1, root } = await persistentHarness(new MockAdapter([
-      toolCallResponse('search-1', TOOL_SEARCH_NAME, { names: ['fetch'] }),
-      textResponse('found it'),
-    ]), defer)
-    fixture(ctx1, 'fetch')
-    const sessionId = brandString<SessionId>('deferred-resume')
-    const created = await ctx1.agents.create({ sessionId, agentOptions: { provider: 'mock', model: 'mock' } })
-    created.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'find fetch' }], source: { kind: 'user' } }))
-    await waitForIdle(ctx1, created.agent)
-    await created.dispose()
-    await ctx1.fiber.dispose()
-
-    const adapter = new MockAdapter([textResponse('resumed')])
-    const ctx2 = await mountPersistentHarness(root, adapter, undefined, defer)
-    fixture(ctx2, 'fetch')
-    const resumed = await ctx2.agents.resume({ resumeSessionId: sessionId, agentOptions: { provider: 'mock', model: 'mock' } })
-    resumed.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'again' }], source: { kind: 'user' } }))
-    await waitForIdle(ctx2, resumed.agent)
-    expect(adapter.requests[0]?.tools?.map(schema => schema.name)).toEqual(['fetch', TOOL_SEARCH_NAME])
-    await resumed.dispose()
-    await ctx2.fiber.dispose()
-  })
-
   it('a rejecting final writer close releases the registries, then rejects disposal', async () => {
     const { ctx } = await persistentHarness(new MockAdapter([textResponse('hi')]))
     const sessionId = brandString<SessionId>('drain-close-fails')
@@ -355,8 +330,8 @@ describe('the session-persistence Agent Note: AgentLoop factory create/resume', 
     await handle.dispose()
     const stored = await readStoredEvents(ctx, sessionId)
     expect(stored).toEqual(seen)
-    // Disposal keeps the pending input for a later lifecycle.
-    expect(stored).toHaveLength(1)
+    expect(stored).toHaveLength(2)
+    expect(stored[1]?.data).toMatchObject({ removedCount: 1, outcome: 'canceled' })
     await ctx.fiber.dispose()
   })
 
@@ -564,6 +539,89 @@ describe('the session-persistence Agent Note: AgentLoop factory create/resume', 
     const stored = await readStoredEvents(ctx2, sessionId)
     expect(stored.map(event => event.type)).toEqual(['turn/start', 'turn/end', 'session/end-seed'])
     expect(stored[1]).toMatchObject({ data: { reason: { kind: 'interrupted' } } })
+    await ctx2.fiber.dispose()
+  })
+
+  it.each([false, true])('resumes interrupted input once, including input already returned (%s)', async (alreadyReturned) => {
+    // Lifecycle 1: a queued prompt was claimed, the process exited during preparation.
+    const sessionId = brandString<SessionId>('interrupted-claim-resume')
+    const { ctx: ctx1, root } = await persistentHarness(new MockAdapter([]))
+    const lost = createUserMessage({ content: [{ type: 'text', text: 'lost to the exit' }], source: { kind: 'user' } })
+    const later = createUserMessage({ content: [{ type: 'text', text: 'queued later' }], source: { kind: 'user' } })
+    const seed: SessionEvent[] = [
+      { type: 'agent/inbox/spliced', seq: SessionSeq(0), time: 1, data: { target: 'next-turn', start: 0, inserted: [lost] } },
+      { type: 'turn/start', seq: SessionSeq(1), time: 2, data: { turn: 1 } },
+      { type: 'agent/inbox/spliced', seq: SessionSeq(2), time: 3, data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [] } },
+      { type: 'agent/inbox/spliced', seq: SessionSeq(3), time: 4, data: { target: 'next-turn', start: 0, inserted: [later] } },
+    ]
+    if (alreadyReturned) {
+      seed.push({ type: 'agent/inbox/spliced', seq: SessionSeq(4), time: 5, data: { target: 'next-turn', start: 0, inserted: [lost] } })
+    }
+    await seedStoredSession(ctx1, sessionId, seed)
+    await ctx1.fiber.dispose()
+
+    // Lifecycle 2: the repair closes the Turn interrupted; the return follows, visible at agent/created.
+    const ctx2 = await mountPersistentHarness(root, new MockAdapter([textResponse('ran lost'), textResponse('ran later'), textResponse('ran wake')]))
+    const seenAtCreated: string[][] = []
+    ctx2.on('agent/created', ({ agent }) => { seenAtCreated.push(agent.inbox.nextTurn.map(message => text(message))) })
+    const handle = await ctx2.agents.resume({ resumeSessionId: sessionId, agentOptions: { provider: 'mock', model: 'mock' } })
+    expect(seenAtCreated).toEqual([['lost to the exit', 'queued later']])
+    expect(handle.agent.status).toBe('idle')
+    const returned = handle.agent.session.snapshotEvents().filter(event =>
+      event.type === 'agent/inbox/spliced' && event.data.inserted.some(message => message.id === lost.id))
+    expect(returned).toHaveLength(2)
+    // The next wake runs the returned prompt first.
+    handle.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'wake' }], source: { kind: 'user' } }))
+    await waitForIdle(ctx2, handle.agent)
+    expect(handle.agent.session.snapshotEvents().flatMap(event => event.type === 'user/message' ? [text(event.data)] : []))
+      .toEqual(['lost to the exit', 'queued later', 'wake'])
+    await handle.dispose()
+    await ctx2.fiber.dispose()
+  })
+
+  it('never restores a claim inherited from a crashed parent, at the fork or on the fork\'s own resume', async () => {
+    // The parent crashed after claiming a prompt; a cold read closes its turn as interrupted inside the inherited prefix.
+    const parentId = brandString<SessionId>('crashed-parent')
+    const { ctx: ctx1, root } = await persistentHarness(new MockAdapter([]))
+    const claimed = createUserMessage({ content: [{ type: 'text', text: 'claimed by the parent' }], source: { kind: 'user' } })
+    const queued = createUserMessage({ content: [{ type: 'text', text: 'still queued in the parent' }], source: { kind: 'user' } })
+    const stored: SessionEvent[] = [
+      { type: 'agent/inbox/spliced', seq: SessionSeq(0), time: 1, data: { target: 'next-turn', start: 0, inserted: [claimed, queued] } },
+      { type: 'turn/start', seq: SessionSeq(1), time: 2, data: { turn: 1 } },
+      { type: 'agent/inbox/spliced', seq: SessionSeq(2), time: 3, data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [] } },
+    ]
+    await seedStoredSession(ctx1, parentId, stored)
+    const repaired = [...stored, ...interruptedTurnClosers(stored)]
+    expect(repaired.at(-1)).toMatchObject({ type: 'turn/end', data: { reason: { kind: 'interrupted' } } })
+    const seed = buildForkSeed(repaired, SessionSeq(repaired.length - 1))
+    const inheritedEventCount = SessionLogOffset(repaired.length)
+
+    // Lifecycle 1: the live fork keeps the parent's queue and does not revive its claim.
+    const fork = await ctx1.agents.create({
+      sessionId: brandString<SessionId>('live-fork'),
+      seed,
+      parentSource: { sessionId: parentId, endSeq: inheritedEventCount },
+      inheritedEventCount,
+      meta: { isSeeded: true },
+      agentOptions: { provider: 'mock', model: 'mock' },
+    })
+    expect(fork.agent.inbox.nextTurn.map(message => text(message))).toEqual(['still queued in the parent'])
+    expect(fork.agent.session.snapshotEvents().filter(event => event.type === 'agent/inbox/spliced')).toHaveLength(2)
+    await fork.dispose()
+
+    // Lifecycle 2: a stored fork that never ran a turn resumes without reviving the claim either.
+    const storedForkId = brandString<SessionId>('stored-fork')
+    const detached = ctx1.sessions.prepare(storedForkId, { seed, inheritedEventCount, meta: { isSeeded: true } })
+    const forkHandle = await ctx1.sessionPersistence.create(detached.header, { inheritedEventCount })
+    await forkHandle.append(detached.snapshotEvents())
+    await forkHandle.close()
+    await ctx1.fiber.dispose()
+
+    const ctx2 = await mountPersistentHarness(root, new MockAdapter([]))
+    const handle = await ctx2.agents.resume({ resumeSessionId: storedForkId, agentOptions: { provider: 'mock', model: 'mock' } })
+    expect(handle.agent.inbox.nextTurn.map(message => text(message))).toEqual(['still queued in the parent'])
+    expect(handle.agent.session.snapshotEvents().filter(event => event.type === 'agent/inbox/spliced')).toHaveLength(2)
+    await handle.dispose()
     await ctx2.fiber.dispose()
   })
 
@@ -806,9 +864,9 @@ describe('the session-persistence Agent Note: AgentLoop factory create/resume', 
     const retry = await ctx.agents.resume({ resumeSessionId: sessionId })
     expect(retry.agent.inbox.nextStep).toEqual([pending])
     await retry.dispose()
-    // Disposing the published agent keeps the input for a later lifecycle too.
     const disposed = await readStoredEvents(ctx, sessionId)
-    expect(disposed.filter(event => event.type === 'agent/inbox/spliced')).toHaveLength(1)
+    expect(disposed.filter(event => event.type === 'agent/inbox/spliced').at(-1)?.data)
+      .toMatchObject({ target: 'next-step', removedCount: 1, outcome: 'canceled' })
     await ctx.fiber.dispose()
   })
 
@@ -969,7 +1027,7 @@ describe('the session-persistence Agent Note: AgentLoop factory create/resume', 
     await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(AgentRegistry)
     const loopFiber = await ctx.plugin(AgentLoop, { agents: [] })
     await ctx.plugin(JsonlSessionPersistence, { root })
@@ -1051,7 +1109,8 @@ describe('the session-persistence Agent Note: AgentLoop factory create/resume', 
     a1.inject(createUserMessage({ content: [{ type: 'text', text: 'background job 42 finished' }], source: { kind: 'tool-bash' } }))
     await a1.whenIdle()
     await ctx1.sessions.flush(a1.session)
-    // Simulate a wedged first lifecycle: the still-open kernel write lock would
+    // Simulate a wedged first lifecycle: a graceful dispose would durably
+    // discard the pending inject, and the still-open kernel write lock would
     // otherwise exclude the second lifecycle. Removing the lock file orphans
     // the held inode so the resumer locks a fresh one (the documented
     // forfeit-by-unlink escape hatch).
@@ -1073,35 +1132,6 @@ describe('the session-persistence Agent Note: AgentLoop factory create/resume', 
     await ctx1.fiber.dispose()
   })
 
-  it.skipIf(process.platform === 'win32')('disposal keeps pending input and its unstarted claimed batch for a resumed lifecycle', async () => {
-    const { ctx: first, root } = await persistentHarness(new MockAdapter([]))
-    const sessionId = brandString<SessionId>('dispose-keeps-inbox')
-    const handle = await first.agents.create({ sessionId, agentOptions: { provider: 'mock', model: 'mock' } })
-    const preStep = Promise.withResolvers<undefined>()
-    first.on('agent/pre-step', async ({ signal }, next) => {
-      preStep.resolve(undefined)
-      if (!signal.aborted) {
-        await new Promise<void>((resolve) => { signal.addEventListener('abort', () => { resolve() }, { once: true }) })
-      }
-      return next()
-    })
-    handle.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'claimed' }], source: { kind: 'user' } }))
-    await preStep.promise
-    handle.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'queued' }], source: { kind: 'user' } }))
-    await handle.dispose()
-    await first.fiber.dispose()
-
-    const second = await mountPersistentHarness(root, new MockAdapter([]))
-    const resumed = await second.agents.resume({ resumeSessionId: sessionId, agentOptions: { provider: 'mock', model: 'mock' } })
-    expect(resumed.agent.inbox.nextTurn.map(message => message.content)).toEqual([
-      [{ type: 'text', text: 'claimed' }],
-      [{ type: 'text', text: 'queued' }],
-    ])
-    expect(resumed.agent.session.snapshotEvents().some(event =>
-      event.type === 'agent/inbox/spliced' && event.data.outcome === 'canceled')).toBe(false)
-    await second.fiber.dispose()
-  })
-
   it.each(['resume', 'fork'] as const)('%s continues persisted history after a live scheduler failure', async (mode) => {
     const firstAdapter = new MockAdapter([[
       { type: 'block-start', index: 0, blockType: 'tool-call' },
@@ -1119,18 +1149,16 @@ describe('the session-persistence Agent Note: AgentLoop factory create/resume', 
       }))
       const sessionId = brandString<SessionId>('failed-tool-history')
       const initial = await first.agents.create({ sessionId, agentOptions: { provider: 'mock', model: 'mock' } })
-      const executor = new NativeToolExecutor.NativeToolExecutor(initial.agent.ctx)
-      executor.execute = async (input) => {
+      const execute = vi.spyOn(ToolsService.prototype, 'execute').mockImplementation(async (input) => {
         if (input.log === undefined || input.agent === undefined) throw new Error('test expects a logged Agent step')
         const { agent, log: { turn, step } } = input
         const call = input.calls[0]!
         agent.session.append('tool/call', { turn, step, callId: call.id, name: call.name, arguments: call.arguments })
         throw new Error('executor failed after accepting its first call')
-      }
-      initial.agent.ctx.tools.setExecutor(executor)
+      })
       const failed = waitForIdle(first, initial.agent)
       initial.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'try tools' }], source: { kind: 'user' } }))
-      await failed
+      try { await failed } finally { execute.mockRestore() }
       await initial.dispose()
       await first.fiber.dispose()
 
@@ -1179,11 +1207,14 @@ describe('the session-persistence Agent Note: AgentLoop factory create/resume', 
     // Lifecycle 1: run one full turn, persisting it.
     const adapter1 = new MockAdapter([textResponse('first answer')])
     const { ctx: ctx1, root } = await persistentHarness(adapter1)
-    const h1 = await ctx1.agents.create({ sessionId: brandString<SessionId>('sess-resume'), meta: { cwd: '/w' } })
+    const h1 = await ctx1.agents.create({
+      sessionId: brandString<SessionId>('sess-resume'), meta: { cwd: '/w' }, agentOptions: { provider: 'mock', model: 'mock' },
+    })
     const a1 = h1.agent
     a1.followup(createUserMessage({ content: [{ type: 'text', text: 'first question' }], source: { kind: 'user' } }))
     await waitForIdle(ctx1, a1)
     const events1 = a1.session.snapshotEvents()
+    expect(events1.at(-1)).toMatchObject({ type: 'turn/end', data: { reason: { kind: 'completed' } } })
     const seqs1 = events1.map(e => e.seq)
     expect(seqs1).toEqual([...seqs1].sort((x, y) => x - y)) // contiguous
     await h1.dispose()
@@ -1221,7 +1252,7 @@ describe('the session-persistence Agent Note: AgentLoop factory create/resume', 
     await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(AgentRegistry)
     await ctx.plugin(AgentLoop, { agents: [] })
     ctx.llm.registerAdapter(['mock'], adapter)
@@ -1490,7 +1521,7 @@ describe('configured-start failure edges', () => {
     await configured.plugin(SessionProjectionRegistry)
     await configured.plugin(SystemPrompt)
     await configured.plugin(ToolRuntime)
-    await configured.plugin(NativeToolExecutor)
+    await configured.plugin(NativeToolRegistry)
     await configured.plugin(AgentRegistry)
     await configured.plugin(JsonlSessionPersistence, { root })
     configured.llm.registerAdapter(['mock'], new MockAdapter([]))
@@ -1525,7 +1556,7 @@ describe('configured-start failure edges', () => {
     await configured.plugin(SessionProjectionRegistry)
     await configured.plugin(SystemPrompt)
     await configured.plugin(ToolRuntime)
-    await configured.plugin(NativeToolExecutor)
+    await configured.plugin(NativeToolRegistry)
     await configured.plugin(AgentRegistry)
     await configured.plugin(JsonlSessionPersistence, { root })
     configured.llm.registerAdapter(['mock'], new MockAdapter([]))
