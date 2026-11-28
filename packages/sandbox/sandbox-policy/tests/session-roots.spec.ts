@@ -47,7 +47,6 @@ describe('recorded Session workspace roots', () => {
     expect(context).toContain(`Additional writable directories: ${JSON.stringify([shared, lib])}`)
 
     // A detached copy of the same log is not an Agent start and receives nothing.
-    // oxlint-disable-next-line typescript/no-deprecated -- the test copies the full log.
     const copy = Session.create(session.id, session.snapshotEvents(), session.header)
     expect(copy.additionalPaths).toEqual([lib])
     expect(ctx.sandboxPolicy.resolve({ session: copy }).additionalWritableRoots).toEqual([shared])

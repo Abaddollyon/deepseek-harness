@@ -71,8 +71,8 @@ describe('Session additional roots', () => {
       type: 'workspace/roots', seq: SessionSeq(seq), time: 1, data: { additionalPaths: ['/work/lib'] }, ignorable: true,
     })
     const turn: SessionEvent = { type: 'turn/start', seq: SessionSeq(0), time: 1, data: { turn: 1 } }
-    expect(() => validateSessionLog(header, [roots(0)])).not.toThrow()
-    expect(() => validateSessionLog(header, [turn, roots(1)])).toThrow(/ignorable event at seq 0/)
-    expect(() => validateSessionLog(header, [turn, roots(1)], undefined, 'detached')).toThrow(/ignorable event at seq 0/)
+    expect(() => { validateSessionLog(header, [roots(0)]) }).not.toThrow()
+    expect(() => { validateSessionLog(header, [turn, roots(1)]) }).toThrow(/ignorable event at seq 0/)
+    expect(() => { validateSessionLog(header, [turn, roots(1)], undefined, 'detached') }).toThrow(/ignorable event at seq 0/)
   })
 })

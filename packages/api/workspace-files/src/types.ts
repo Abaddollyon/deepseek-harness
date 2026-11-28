@@ -112,8 +112,9 @@ export interface WorkspaceDirectoryEntry {
 export interface WorkspaceDirectoryListing {
   /**
    * The listed directory as a workspace path, relative to the workspace root
-   * and empty for the root itself. A child's path is this value joined with
-   * {@link WorkspaceDirectoryEntry.name} by `/`.
+   * and empty for the root itself: the resolved directory when it is inside the
+   * root, and its child names below the root when a link on its path resolves outside. A child's
+   * path is this value joined with {@link WorkspaceDirectoryEntry.name} by `/`.
    */
   readonly path: string
   /**
@@ -205,13 +206,19 @@ export type WorkspaceFileWatchFrame =
 
 declare module '@deepseek-ai/dsh-typert-protocol' {
   interface RemoteErrorDetailsMap {
-    /** Search cannot run: a Session in an Agent preset's own execution world, missing subprocess, launch/execution failure, or configured timeout. */
+    /**
+     * Search cannot run: a Session in an Agent preset's own execution world, missing subprocess,
+     * launch/execution failure, or configured timeout.
+     */
     'workspace-file/search-failed': Record<string, never>
     /** The filesystem provider cannot initialize a watch for this target. */
     'workspace-file/watch-unsupported': { readonly path: string }
     /** No entry exists at that path inside the workspace. */
     'workspace-file/not-found': { readonly path: string }
-    /** The directory listing or watch path resolves outside the Session's workspace root. */
+    /**
+     * The directory listing or watch path resolves outside the Session's
+     * workspace root, and the path the backend resolved does not descend from that root.
+     */
     'workspace-file/outside-workspace': { readonly path: string }
     /** The requested page exceeds the configured byte cap; nothing is returned. */
     'workspace-file/too-large': { readonly path: string; readonly limit: number }

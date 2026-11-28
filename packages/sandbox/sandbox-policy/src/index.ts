@@ -303,7 +303,7 @@ export class SandboxPolicyService extends Service {
   private async registerSessionRoots(agent: Agent, signal: AbortSignal | undefined): Promise<void> {
     const session = agent.session
     // Structural Session doubles that predate multi-root workspaces carry no additionalPaths.
-    const roots: readonly string[] = session.additionalPaths ?? []
+    const roots: readonly string[] = Array.isArray(session.additionalPaths) ? session.additionalPaths : []
     if (roots.length === 0) return
     const directories = this.ctx.get('workingDirectory')
     for (const root of roots) {

@@ -57,8 +57,8 @@ export interface DeferredToolEntry {
 }
 
 /**
- * One scope's deferral over the tools it sees for a step, as the registry
- * hands it to the selected executor.
+ * One scope's deferral over the tools it sees for a step, as `ctx.tools`
+ * computes it for the selected root registry.
  */
 export interface ToolDeferral {
   /** Tools the scope's defer policy lists by name only, activated or not. */

@@ -6,8 +6,8 @@
   en: 1c67fea11cb4a325
   zh: 7dc1256148273b02
 /deepseek-ai-dsh-agent-tool-presentation:
-  en: d23966e07721314a
-  zh: 3b7eeddd01d2ed6c
+  en: dc22632ea80beb37
+  zh: f00aba31877d1170
 /deepseek-ai-dsh-agent-tool-presentation/summary:
   en: 022dfefff757a3d5
   zh: 90e3c038edbfaffa
@@ -15,14 +15,14 @@
   en: d152484eb41ac6b4
   zh: 09388d293f9be9cb
 /deepseek-ai-dsh-agent-tool-presentation/use-this-package:
-  en: 9ad88c3b4d6e389e
-  zh: f5d78ac15598aabb
+  en: 4c226705b43a760d
+  zh: c6a4e820bb075001
 /deepseek-ai-dsh-agent-tool-presentation/use-this-package/add-the-row-to-a-preset:
-  en: 11f087af4b45afa5
-  zh: d96e667de908293b
+  en: 4feb1e3c0484f4e6
+  zh: 2644b86b91d099dc
 /deepseek-ai-dsh-agent-tool-presentation/use-this-package/what-ptc-mode-requires:
-  en: 1dbf0a453121497f
-  zh: 0740aa8a0d52b276
+  en: 0d2251b6538ee46e
+  zh: 1c57eb8af5a9f0b4
 /deepseek-ai-dsh-agent-tool-presentation/use-this-package/one-presentation-per-agent:
   en: ef631aec8899a240
   zh: 52d9298084f8da05
@@ -30,20 +30,20 @@
   en: ce7e776e9d516bdb
   zh: 59d2751743db7795
 /deepseek-ai-dsh-agent-tool-presentation/understand-the-implementation/design-concept:
-  en: 0fbb3dd32193e54c
-  zh: 5b3835aef5115bb7
+  en: e17f0c5facf0c5fc
+  zh: 7abe99c28dce4fd4
 /deepseek-ai-dsh-agent-tool-presentation/understand-the-implementation/source-map:
-  en: 58323ed63a39635c
-  zh: c5f598af92fff7a7
+  en: f73072cad60c80df
+  zh: cbc11f80420c0e0f
 /deepseek-ai-dsh-agent-tool-presentation/understand-the-implementation/behavior-notes:
-  en: 1414929c7fecd00b
-  zh: 570658626d0dfb13
+  en: 332431aa5c9a3509
+  zh: 39643a7948a85cec
 /deepseek-ai-dsh-agent-tool-presentation/further-exploration:
-  en: 6a1d0096e4da25e4
-  zh: 9d5de770addb69d2
+  en: 53511734744f5636
+  zh: 52e83d0d7115e75d
 /deepseek-ai-dsh-agent-tool-presentation/model-experience:
-  en: 2e6587a458bdc063
-  zh: d0a7c925839eebde
+  en: f868dc7504063d4e
+  zh: 1cefaf1357a19a6c
 /deepseek-ai-dsh-agent-tool-presentation/model-experience/kv-cache-effect:
   en: c75b16e38577f026
   zh: f802d115af4bf9a1

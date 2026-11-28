@@ -13,9 +13,9 @@ import { createScope } from '@deepseek-ai/dsh-scope'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt, { TOOL_ORDER_REST } from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime, { ToolArgsError, defineTool } from '@deepseek-ai/dsh-tools'
-import { TOOL_SEARCH_NAME } from '@deepseek-ai/dsh-tools/pipeline'
-import type { ToolDeferConfig, ToolExecution, ToolExecutionResult, ToolExecutor } from '@deepseek-ai/dsh-tools'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import { TOOL_SEARCH_NAME, ToolEntries, ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
+import type { ToolDeferConfig, ToolExecution, ToolExecutionResult, ToolRegistry } from '@deepseek-ai/dsh-tools'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import { executeModelToolFixture } from '@deepseek-ai/dsh-tool-testkit'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { Session, SessionId } from '@deepseek-ai/dsh-session'
@@ -47,7 +47,7 @@ async function setup(defer?: ToolDeferConfig) {
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt, {})
   await ctx.plugin(ToolRuntime, defer === undefined ? {} : { defer })
-  await ctx.plugin(NativeToolExecutor)
+  await ctx.plugin(NativeToolRegistry)
   for (const name of ['bash', 'gbrain_query', 'gbrain_put_page', 'mcp__home__light_on']) register(ctx, name)
   return { ctx }
 }
@@ -203,17 +203,45 @@ describe('deferral in the registry', () => {
     expect((await plain.ctx.systemPrompt.assemble()).sections.map(section => section.name)).not.toContain('tools:deferred')
   })
 
-  it('renders the index only through an executor that lists deferred tools there', async () => {
+  it('renders the index only through a root that lists deferred tools there', async () => {
     const { ctx } = await setup({ include: ['gbrain_*'] })
     const agent = agentWith('declares-all')
     const scoped = await scopeOf(ctx, agent)
-    const declaresAll: ToolExecutor = {
-      describe: tools => ({ schemas: tools.map(({ name, description, parameters }) => ({ name, description, parameters })) }),
-      execute: () => Promise.reject(new Error('not called')),
+    const entries = new ToolEntries('declares-all')
+    const declaresAll: ToolRegistry = {
+      register: tool => entries.register(tool),
+      include: source => entries.include(source),
+      get: (name, scope) => entries.get(name, scope),
+      getAll: scope => entries.getAll(scope),
     }
-    scoped.tools.setExecutor(declaresAll)
+    scoped.tools.setRoot(declaresAll)
     expect(await indexOf(ctx, agent)).toBe('')
     expect(await wireNames(ctx, agent)).toEqual(['bash', 'gbrain_put_page', 'gbrain_query', 'mcp__home__light_on', TOOL_SEARCH_NAME])
+  })
+
+  it('keeps deferred tools callable inside a captured ToolStep and reveals them on the next step after tool_search', async () => {
+    const { ctx } = await setup({ include: ['gbrain_*'] })
+    const agent = agentWith('step-agent')
+    await scopeOf(ctx, agent)
+    const firstStep = ToolStep.capture(ctx.tools, agent)
+    const firstAssembly = await ctx.systemPrompt.assemble({ scope: agent, toolStep: firstStep })
+    expect(firstAssembly.tools.map(tool => tool.name)).toEqual(['bash', 'mcp__home__light_on', TOOL_SEARCH_NAME])
+    expect(firstAssembly.sections.find(section => section.name === 'tools:deferred')?.text).toContain('- `gbrain_put_page`')
+
+    // Calling a deferred tool with invalid args inside the step carries its declaration.
+    const badArgs = await executeModelToolFixture(ctx, {
+      signal, callId: ToolCallId('bad'), name: 'gbrain_put_page', arguments: {}, agent, toolStep: firstStep,
+    })
+    expect(text(badArgs)).toContain('Declaration of gbrain_put_page:\n{\n  "name": "gbrain_put_page"')
+
+    // Activating through tool_search in the first step exposes the tool in the second step.
+    const searched = await executeModelToolFixture(ctx, {
+      signal, callId: ToolCallId('search'), name: TOOL_SEARCH_NAME, arguments: { names: ['gbrain_put_page'] }, agent, toolStep: firstStep,
+    })
+    expect(searched.isError).toBe(false)
+    const secondStep = ToolStep.capture(ctx.tools, agent)
+    const secondAssembly = await ctx.systemPrompt.assemble({ scope: agent, toolStep: secondStep })
+    expect(secondAssembly.tools.map(tool => tool.name)).toEqual(['bash', 'gbrain_put_page', 'mcp__home__light_on', TOOL_SEARCH_NAME])
   })
 
   it('registers the native index for a scoped policy and on the first deferLoading tool', async () => {
@@ -288,7 +316,7 @@ describe('deferral in the registry', () => {
       await ctx.plugin(SessionProjectionRegistry)
       await ctx.plugin(SystemPrompt, { toolOrder: [TOOL_SEARCH_NAME, TOOL_ORDER_REST] })
       await ctx.plugin(ToolRuntime, { defer: { include: ['gbrain_*'] } })
-      await ctx.plugin(NativeToolExecutor)
+      await ctx.plugin(NativeToolRegistry)
       for (const name of ['bash', 'gbrain_query']) register(ctx, name)
       expect(await wireNames(ctx)).toEqual([TOOL_SEARCH_NAME, 'bash'])
     } finally { await ctx.fiber.dispose() }

@@ -1,7 +1,7 @@
 /**
  * Declare which tools every Agent in the mounting scope sees by name only,
  * and select built-in tool execution for them (deprecated: mount
- * @deepseek-ai/dsh-tool-executor-native or @deepseek-ai/dsh-tool-executor-ptc
+ * @deepseek-ai/dsh-tool-registry-native or @deepseek-ai/dsh-tool-registry-ptc
  * directly).
  * @module
  */
@@ -9,15 +9,15 @@
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import type { ToolDeferConfig } from '@deepseek-ai/dsh-tools'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
-import * as PtcToolExecutor from '@deepseek-ai/dsh-tool-executor-ptc'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
+import * as PtcToolRegistry from '@deepseek-ai/dsh-tool-registry-ptc'
 
 /** Cordis plugin name. */
 export const name = 'tool-presentation'
 
 /**
  * Native selection does not require a program runtime; the PTC child waits
- * for its runtime before registering an executor in this scope.
+ * for its runtime before installing a root registry in this scope.
  */
 export const inject = ['tools']
 
@@ -26,8 +26,8 @@ export interface Config {
   /**
    * The form this agent's model sees. `native` sends every visible schema,
    * `ptc` sends only `run_code` plus a generated SDK. Omitted keeps the
-   * inherited executor. Compatibility only: new compositions mount the native
-   * or PTC executor plugin directly.
+   * inherited root registry. Compatibility only: new compositions mount the
+   * native or PTC root registry plugin directly.
    */
   mode?: 'native' | 'ptc'
   /**
@@ -49,9 +49,9 @@ export const Config: z<Config> = z.object({
 })
 
 /**
- * Declare the defer policy and tool execution for every agent this composition covers.
+ * Declare the defer policy and tool presentation for every agent this composition covers.
  * @param ctx - the mounting composition's scope context (a preset's standing scope).
- * @param config - the defer policy and the selected execution.
+ * @param config - the defer policy and the selected presentation.
  */
 export function apply(ctx: Context, config: Config): void {
   const mode = config.mode
@@ -61,5 +61,5 @@ export function apply(ctx: Context, config: Config): void {
   // `deferAs` is itself the effect — it registers through the calling context
   // and hands back that exact disposer — so the declaration unwinds with this row.
   if (config.defer !== undefined) ctx.tools.deferAs(config.defer)
-  if (mode !== undefined) ctx.plugin(mode === 'native' ? NativeToolExecutor : PtcToolExecutor)
+  if (mode !== undefined) ctx.plugin(mode === 'native' ? NativeToolRegistry : PtcToolRegistry)
 }

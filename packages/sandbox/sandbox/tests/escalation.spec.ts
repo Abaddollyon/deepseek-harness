@@ -127,25 +127,26 @@ describe('approveEscalation', () => {
     ['read-only', 'workspace-write'],
     ['read-only', 'danger-full-access'],
     ['workspace-write', 'danger-full-access'],
-  ] as const)('a narrower %s target under %s is granted without asking', async (requestedMode, effectiveMode) => {
+  ] as const)('a weaker %s target keeps the effective %s mode without asking', async (requestedMode, effectiveMode) => {
     const seen: unknown[] = []
-    await expect(approveEscalation(req({ requestedMode, effectiveMode }), ingredients({ approver: approver('rejected', r => seen.push(r)) })))
-      .resolves.toBe(requestedMode)
-    await expect(approveEscalation(req({ requestedMode, effectiveMode }), ingredients({ approver: undefined, agent: undefined })))
-      .resolves.toBe(requestedMode)
+    const request = req({ requestedMode, effectiveMode })
+    await expect(approveEscalation(request, ingredients({ approver: approver('rejected', r => seen.push(r)) })))
+      .resolves.toBe(effectiveMode)
+    await expect(approveEscalation(request, ingredients({ approver: undefined, agent: undefined })))
+      .resolves.toBe(effectiveMode)
     expect(seen).toEqual([])
   })
 
-  it('an unsupported target or effective mode fails closed without asking', async () => {
+  it('an unknown target or effective mode fails closed without asking', async () => {
     const seen: unknown[] = []
     const spy = ingredients({ approver: approver('allowed-once', r => seen.push(r)) })
     await expect(approveEscalation(req({ requestedMode: 'unknown-mode' }), spy))
-      .rejects.toThrow('sandbox_permissions "unknown-mode" is not a supported mode for this call\'s current "read-only" mode')
-    await expect(approveEscalation(req({ requestedMode: 'workspace-write', effectiveMode: 'unknown-mode' as never }), spy))
-      .rejects.toThrow(/is not a supported mode/)
-    await expect(approveEscalation(req({ requestedMode: 'constructor' }), spy))
-      .rejects.toEqual(escalationError('SANDBOX_ESCALATION_INVALID_ARGUMENT'))
+      .rejects.toThrow('unsupported sandbox escalation from "read-only" to "unknown-mode"')
     await expect(approveEscalation(req({ requestedMode: 'unknown-mode' }), spy))
+      .rejects.toEqual(escalationError('SANDBOX_ESCALATION_INVALID_ARGUMENT'))
+    await expect(approveEscalation(req({ requestedMode: 'read-only', effectiveMode: 'unknown-mode' as never }), spy))
+      .rejects.toThrow('unsupported sandbox escalation from "unknown-mode" to "read-only"')
+    await expect(approveEscalation(req({ requestedMode: 'constructor' }), spy))
       .rejects.toEqual(escalationError('SANDBOX_ESCALATION_INVALID_ARGUMENT'))
     expect(seen).toEqual([])
   })

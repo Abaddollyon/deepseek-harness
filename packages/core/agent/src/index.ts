@@ -11,7 +11,7 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { isPromise } from 'node:util/types'
 import { scopeTarget } from '@deepseek-ai/dsh-scope'
 import type { Scoped } from '@deepseek-ai/dsh-scope'
-import type { Session, SessionEvent, SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
+import type { Session, SessionEvent, SessionId, SessionLogOffset, SessionOrigin } from '@deepseek-ai/dsh-session'
 import type { ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
 import { installTurnArchiveAdmission } from './archive-admission.ts'
 import type { Agent, TurnBoundaryProjection } from './types.ts'
@@ -68,9 +68,10 @@ export interface CreateAgentOptions {
   readonly sessionId: SessionId
   /**
    * Session creation metadata: validated absolute `cwd`, `additionalPaths`
-   * beside it, `parentSession` fork lineage, the `isSeeded` fork marker, the
-   * coarse `origin` classification, and the `delegationDepth` recursion budget.
-   * Mirrors the `cwd`/`additionalPaths`/`parentSession`/`isSeeded`/`origin`/`delegationDepth` fields of
+   * beside it, the `parentSession` creator or side source, the `isSeeded` fork
+   * marker, the coarse `origin` classification, and the `delegationDepth`
+   * recursion budget. Mirrors the
+   * `cwd`/`additionalPaths`/`parentSession`/`isSeeded`/`origin`/`delegationDepth` fields of
    * {@link CreateSessionOptions.meta} in dsh-session (the internal-only
    * `createdAt`, used when reconstructing a persisted session, is deliberately
    * excluded — a factory caller never sets it). This is durable session data,
@@ -82,7 +83,7 @@ export interface CreateAgentOptions {
     readonly additionalPaths?: readonly string[]
     readonly parentSession?: SessionId
     readonly isSeeded?: boolean
-    readonly origin?: 'subagent'
+    readonly origin?: SessionOrigin
     readonly delegationDepth?: number
     readonly agentPreset?: string
   }

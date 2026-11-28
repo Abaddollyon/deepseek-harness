@@ -22,7 +22,8 @@ export class McpGeneration {
    * @param client - the MCP client this generation connects.
    * @param closeTimeoutMs - budget for transport closure and owned work during {@link close}.
    * @param diagnostic - renders a cleanup failure for the close result.
-   * @param wrap - optional caller wrapper around the configured transport; the generation still owns the returned transport's `start`, `close` and `onclose`.
+   * @param wrap - optional caller wrapper around the configured transport;
+   *   the generation still owns the returned transport's `start`, `close` and `onclose`.
    */
   constructor(
     readonly client: Client,

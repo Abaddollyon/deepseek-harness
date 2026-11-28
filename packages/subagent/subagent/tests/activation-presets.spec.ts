@@ -126,7 +126,7 @@ describe('a child agent composed in-process', () => {
     const run = await startPreparedActivation(spawnRequest(parent), { target: { agentPreset: 'reviewing', cwd: '/remote/work' } })
     await run.result
 
-    expect(ctx.tools.schemas(run.localAgent).map(schema => schema.name)).toEqual(['reviewing_only'])
+    expect(ctx.tools.getAll(run.localAgent).map(schema => schema.name)).toEqual(['reviewing_only'])
     expect(run.localAgent?.session.header).toMatchObject({ agentPreset: 'reviewing', cwd: '/remote/work' })
     // Recorded as an independent selection, which is what a cold resume restores.
     expect(run.localAgent?.session.snapshotEvents().flatMap(event =>
@@ -140,7 +140,7 @@ describe('a child agent composed in-process', () => {
     const run = await startPreparedActivation(spawnRequest(parent), { target: { agentPreset: 'coding' } })
     await run.result
 
-    expect(ctx.tools.schemas(run.localAgent).map(schema => schema.name)).toEqual(['preset_only'])
+    expect(ctx.tools.getAll(run.localAgent).map(schema => schema.name)).toEqual(['preset_only'])
     expect(run.localAgent?.session.header.agentPreset).toBe('coding')
     expect(run.localAgent?.session.snapshotEvents().some(event => event.type === 'agent-preset/selected')).toBe(false)
     await run.dispose()
@@ -205,7 +205,7 @@ describe('a child agent composed in-process', () => {
     await inherited.result
     expect(adapter.requests.map(request => request.tools?.map(tool => tool.name)))
       .toEqual([['new_preset_only'], ['preset_only']])
-    expect(ctx.tools.schemas(parent).map(tool => tool.name)).toEqual(['preset_only'])
+    expect(ctx.tools.getAll(parent).map(tool => tool.name)).toEqual(['preset_only'])
     await selected.dispose()
     await inherited.dispose()
   })

@@ -996,7 +996,9 @@ export class SessionStore extends Service {
       }
     }
     const header = buildSessionHeader(sessionId, options?.meta)
-    const session = Session.create(sessionId, options?.seed, header, options?.inheritedEventCount, this.projections, options?.meta?.additionalPaths)
+    const session = Session.create(
+      sessionId, options?.seed, header, options?.inheritedEventCount, this.projections, options?.meta?.additionalPaths,
+    )
     attachments.set(session, null)
     return session
   }
