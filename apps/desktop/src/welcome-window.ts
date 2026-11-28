@@ -4,6 +4,14 @@ import type { SignInAttemptId } from '@deepseek-ai/dsh-deepseek-account/types'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { app, BrowserWindow, ipcMain, type BrowserWindowConstructorOptions, type IpcMainInvokeEvent } from 'electron'
+import {
+  DEFAULT_DESKTOP_BRAND,
+  encodeWelcomeBrand,
+  isCustomDesktopBrand,
+  readBrandMarkDataUri,
+  toWelcomeBrand,
+  type DesktopBrand,
+} from './brand.ts'
 import type { DesktopLocale } from './locale.ts'
 import { WELCOME_IPC, type WelcomeOperations } from './welcome-api.ts'
 
@@ -11,9 +19,27 @@ import { WELCOME_IPC, type WelcomeOperations } from './welcome-api.ts'
  * Resolve the fixed-size welcome window's native material and controls.
  * @param platform - operating system hosting Electron.
  * @param locale - shell-owned localized copy.
+ * @param brand - optional Desktop brand overlay for colors and pool-key metadata.
+ * @param brandAssetsDir - optional directory holding a custom `welcome-brand.svg`.
  * @returns sandboxed window options with a locale-only preload.
  */
-export function welcomeWindowOptions(platform: NodeJS.Platform, locale: DesktopLocale): BrowserWindowConstructorOptions {
+export function welcomeWindowOptions(
+  platform: NodeJS.Platform,
+  locale: DesktopLocale,
+  brand: DesktopBrand = DEFAULT_DESKTOP_BRAND,
+  brandAssetsDir?: string,
+): BrowserWindowConstructorOptions {
+  const customBrand = isCustomDesktopBrand(brand)
+  const additionalArguments = [`--dsh-welcome-locale=${locale.id}`]
+  if (customBrand) {
+    additionalArguments.push(
+      `--dsh-welcome-brand=${encodeWelcomeBrand(toWelcomeBrand(brand, readBrandMarkDataUri(brandAssetsDir)))}`,
+    )
+  }
+  const winSymbolColor = brand.darkOnly ? brand.chrome.darkSymbolColor : '#0F1115'
+  const backgroundColor = platform === 'darwin' || (platform === 'win32' && !brand.darkOnly)
+    ? '#00000000'
+    : brand.chrome.welcomeBackground
   return {
     width: 600,
     height: 700,
@@ -24,7 +50,7 @@ export function welcomeWindowOptions(platform: NodeJS.Platform, locale: DesktopL
     fullscreenable: false,
     show: false,
     title: locale.messages.welcomeTitle,
-    backgroundColor: platform === 'darwin' || platform === 'win32' ? '#00000000' : '#FFFFFF',
+    backgroundColor,
     ...(platform === 'darwin' ? {
       titleBarStyle: 'hidden',
       trafficLightPosition: { x: 21, y: 21 },
@@ -33,12 +59,12 @@ export function welcomeWindowOptions(platform: NodeJS.Platform, locale: DesktopL
     } as const : {}),
     ...(platform === 'win32' ? {
       titleBarStyle: 'hidden',
-      titleBarOverlay: { color: '#00000000', symbolColor: '#0F1115', height: 42 },
-      backgroundMaterial: 'acrylic',
+      titleBarOverlay: { color: brand.darkOnly ? brand.chrome.welcomeBackground : '#00000000', symbolColor: winSymbolColor, height: 42 },
+      ...(brand.darkOnly ? {} : { backgroundMaterial: 'acrylic' as const }),
     } as const : {}),
     webPreferences: {
       preload: fileURLToPath(new URL('./preload-welcome.cjs', import.meta.url)),
-      additionalArguments: [`--dsh-welcome-locale=${locale.id}`],
+      additionalArguments,
       nodeIntegration: false,
       contextIsolation: true,
       sandbox: true,
@@ -54,10 +80,17 @@ let disposeActiveHandlers: (() => void) | undefined
  * Replaces IPC ownership immediately; the caller closes the previous native window.
  * @param locale - shell-owned localized copy.
  * @param operations - credential write and this-launch-only skip actions.
+ * @param brand - optional Desktop brand overlay.
+ * @param brandAssetsDir - optional directory holding a custom `welcome-brand.svg`.
  * @returns the visible window; a failed load destroys it before rejecting.
  */
-export async function openWelcomeWindow(locale: DesktopLocale, operations: WelcomeOperations): Promise<BrowserWindow> {
-  const options = welcomeWindowOptions(process.platform, locale)
+export async function openWelcomeWindow(
+  locale: DesktopLocale,
+  operations: WelcomeOperations,
+  brand: DesktopBrand = DEFAULT_DESKTOP_BRAND,
+  brandAssetsDir?: string,
+): Promise<BrowserWindow> {
+  const options = welcomeWindowOptions(process.platform, locale, brand, brandAssetsDir)
   const window = new BrowserWindow(options)
   disposeActiveHandlers?.()
   let active = true

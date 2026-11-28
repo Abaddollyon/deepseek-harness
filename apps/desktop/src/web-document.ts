@@ -1,21 +1,52 @@
 /** Local Web document and authenticated HTTP forwarding for the application window. */
 import { readFile } from 'node:fs/promises'
 import { extname, resolve, sep } from 'node:path'
+import { DEFAULT_DESKTOP_BRAND, type DesktopBrand } from './brand-config.ts'
 
 const MIME: Readonly<Record<string, string>> = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.json': 'application/json',
   '.woff2': 'font/woff2', '.png': 'image/png', '.ico': 'image/x-icon',
+  '.webmanifest': 'application/manifest+json',
 }
 const BOOT = '<script>globalThis.__DSH_BOOT_READY__ = Promise.withResolvers()</script>'
+
+function escapeHtml(text: string): string {
+  return text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+}
+
+function renderWebIndexHtml(
+  source: string,
+  brand?: Pick<DesktopBrand, 'productName' | 'darkOnly' | 'chrome'>,
+): string {
+  const brandedTitle = brand !== undefined && brand.productName !== DEFAULT_DESKTOP_BRAND.productName
+  const brandedBackground = brand !== undefined
+    && (brand.darkOnly || brand.chrome.darkBackground !== DEFAULT_DESKTOP_BRAND.chrome.darkBackground)
+  const injection = brandedBackground
+    ? `${BOOT}<style>html,body{background:${brand.chrome.darkBackground};}</style>`
+    : BOOT
+  let html = source.replace('<head>', `<head>${injection}`)
+  if (brandedTitle) {
+    const titleTag = `<title>${escapeHtml(brand.productName)}</title>`
+    html = /<title>[\s\S]*?<\/title>/iu.test(html)
+      ? html.replace(/<title>[\s\S]*?<\/title>/iu, titleTag)
+      : html.replace('<head>', `<head>${titleTag}`)
+  }
+  return html
+}
 
 /**
  * Read an application-owned static asset; the index waits for asynchronous Host injections.
  * @param request - Local application request.
  * @param root - Packaged Web dist directory.
+ * @param brand - Optional Desktop brand overlay for initial title and dark background paint.
  * @returns Static response, or a missing/invalid path response.
  */
-export async function serveWebDocument(request: Request, root: string): Promise<Response> {
+export async function serveWebDocument(
+  request: Request,
+  root: string,
+  brand?: Pick<DesktopBrand, 'productName' | 'darkOnly' | 'chrome'>,
+): Promise<Response> {
   if (!['GET', 'HEAD'].includes(request.method)) return new Response(null, { status: 405 })
   const url = new URL(request.url)
   let pathname: string
@@ -29,7 +60,7 @@ export async function serveWebDocument(request: Request, root: string): Promise<
     throw error
   }
   const content = pathname === '/' || pathname === '/index.html'
-    ? body.toString().replace('<head>', '<head>' + BOOT) : new Uint8Array(body)
+    ? renderWebIndexHtml(body.toString(), brand) : new Uint8Array(body)
   return new Response(request.method === 'HEAD' ? null : content, {
     headers: { 'content-type': MIME[extname(target)] ?? 'application/octet-stream' },
   })

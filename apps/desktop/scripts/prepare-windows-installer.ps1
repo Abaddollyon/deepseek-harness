@@ -1,6 +1,6 @@
 ﻿<# Compile the x86 DWM helper and raster assets embedded in the NSIS installer. #>
 [CmdletBinding()]
-param([string]$OutputDirectory, [switch]$TestProgress, [switch]$CompileProgressOnly)
+param([string]$OutputDirectory, [string]$AssetsDirectory, [string]$DarkBackground = '#151517', [switch]$TestProgress, [switch]$CompileProgressOnly)
 $ErrorActionPreference = 'Stop'
 $installerRoot = Join-Path $PSScriptRoot '../installer'
 if (-not $OutputDirectory) { $OutputDirectory = Join-Path $PSScriptRoot '../.desktop-build/targets/win-x64/installer-ui' }
@@ -68,14 +68,19 @@ if ($TestProgress -or $CompileProgressOnly) {
     }
 }
 Add-Type -AssemblyName System.Drawing
+$darkHex = $DarkBackground.TrimStart('#')
+if ($darkHex -notmatch '^[0-9A-Fa-f]{6}$') { throw "Invalid dark background color: $DarkBackground" }
+$darkColor = [Drawing.Color]::FromArgb([Convert]::ToInt32($darkHex.Substring(0, 2), 16), [Convert]::ToInt32($darkHex.Substring(2, 2), 16), [Convert]::ToInt32($darkHex.Substring(4, 2), 16))
 foreach ($asset in @('brand', 'brand-2x', 'brand-dark', 'brand-dark-2x', 'uninstaller-sidebar')) {
-    $image = [Drawing.Image]::FromFile((Join-Path $installerRoot "assets/$asset.png"))
+    $customAsset = if ($AssetsDirectory) { Join-Path $AssetsDirectory "$asset.png" } else { $null }
+    $sourceAsset = if ($customAsset -and (Test-Path -LiteralPath $customAsset -PathType Leaf)) { $customAsset } else { Join-Path $installerRoot "assets/$asset.png" }
+    $image = [Drawing.Image]::FromFile($sourceAsset)
     try {
         $bitmap = [Drawing.Bitmap]::new($image.Width, $image.Height, [Drawing.Imaging.PixelFormat]::Format24bppRgb)
         try {
             $graphics = [Drawing.Graphics]::FromImage($bitmap)
             try {
-                $background = if ($asset -like '*dark*') { [Drawing.Color]::FromArgb(21, 21, 23) } else { [Drawing.Color]::White }
+                $background = if ($asset -like '*dark*') { $darkColor } else { [Drawing.Color]::White }
                 $graphics.Clear($background)
                 $graphics.DrawImage($image, 0, 0, $image.Width, $image.Height)
             } finally { $graphics.Dispose() }

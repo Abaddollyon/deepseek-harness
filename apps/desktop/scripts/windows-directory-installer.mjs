@@ -2,10 +2,53 @@
 import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
+import { DEFAULT_DESKTOP_BRAND } from './desktop-brand.mjs'
 
 const require = createRequire(import.meta.url)
 const templates = join(dirname(require.resolve('app-builder-lib/package.json')), 'templates/nsis')
 const patched = Symbol.for('@deepseek-ai/dsh-desktop/directory-installer')
+let activeBrand = DEFAULT_DESKTOP_BRAND
+
+function normalizeHex6(color) {
+  return color.replace(/^#/u, '').slice(0, 6).toUpperCase()
+}
+
+function hexToColorref(hex6) {
+  return `0x${hex6.slice(4, 6)}${hex6.slice(2, 4)}${hex6.slice(0, 2)}`
+}
+
+/**
+ * Render optional NSIS brand `!define` overrides when packaging a non-stock Desktop brand.
+ * @param {import('./desktop-brand.d.mts').DesktopBrand} brand - Resolved Desktop brand.
+ * @returns {string} Leading NSIS `!define` lines, or empty string for stock defaults.
+ */
+export function renderNsisBrandDefines(brand = DEFAULT_DESKTOP_BRAND) {
+  const lines = []
+  if (brand.registryOwnerKey !== DEFAULT_DESKTOP_BRAND.registryOwnerKey) {
+    lines.push(`!define DSH_COMMAND_OWNER_KEY "${brand.registryOwnerKey}"`)
+  }
+  if (brand.protocolScheme !== DEFAULT_DESKTOP_BRAND.protocolScheme) {
+    lines.push(`!define DSH_PROTOCOL_KEY "Software\\Classes\\${brand.protocolScheme}"`)
+  }
+  if (brand.cliName !== DEFAULT_DESKTOP_BRAND.cliName) {
+    lines.push(`!define DSH_CLI_NAME "${brand.cliName}"`)
+  }
+  if (brand.productName !== DEFAULT_DESKTOP_BRAND.productName) {
+    lines.push(`!define DSH_UNINSTALL_REPORT_PREFIX "${brand.productName.replace(/\s+/gu, '-')}"`)
+  }
+  if (brand.chrome.darkBackground !== DEFAULT_DESKTOP_BRAND.chrome.darkBackground) {
+    const bgHex = normalizeHex6(brand.chrome.darkBackground)
+    lines.push(`!define DSH_DARK_BG "${bgHex}"`)
+    lines.push(`!define DSH_DARK_BG_ARGB 0xFF${bgHex}`)
+    lines.push(`!define DSH_DARK_BG_COLORREF ${hexToColorref(bgHex)}`)
+  }
+  if (brand.chrome.darkSymbolColor !== DEFAULT_DESKTOP_BRAND.chrome.darkSymbolColor) {
+    const fgHex = normalizeHex6(brand.chrome.darkSymbolColor)
+    lines.push(`!define DSH_DARK_FG "${fgHex}"`)
+    lines.push(`!define DSH_DARK_FG_COLORREF ${hexToColorref(fgHex)}`)
+  }
+  return lines.length === 0 ? '' : `${lines.join('\n')}\n`
+}
 
 function replaceOnce(source, before, after) {
   if (source.split(before).length !== 2) throw new Error(`Desktop NSIS template changed: ${before}`)
@@ -63,8 +106,12 @@ export function directoryInstallUtil(source) {
     '    # /KEEP_APP_DATA retains data during relocation; old path registrations must be removed.\n    ${if} $installationDir == $INSTDIR\n      StrCpy $0 "$0 --updated"\n    ${endif}')
 }
 
-/** Install the build-only NSIS adapter without replacing electron-builder's signed bootstrap path. */
-export function installWindowsDirectoryInstaller() {
+/**
+ * Install the build-only NSIS adapter without replacing electron-builder's signed bootstrap path.
+ * @param {import('./desktop-brand.d.mts').DesktopBrand} brand - Optional Desktop brand supplying NSIS defines.
+ */
+export function installWindowsDirectoryInstaller(brand = DEFAULT_DESKTOP_BRAND) {
+  activeBrand = brand
   // The package entry initializes the platform classes before their mutually dependent leaves.
   require('app-builder-lib')
   const { NsisTarget } = require('app-builder-lib/out/targets/nsis/NsisTarget.js')
@@ -92,7 +139,8 @@ export function installWindowsDirectoryInstaller() {
     const uninstaller = join(directory, 'uninstaller.nsh')
     await writeFile(uninstaller, directoryUninstaller(await readFile(join(templates, 'uninstaller.nsh'), 'utf8')))
     adapted = replaceOnce(adapted, '!include "uninstaller.nsh"', `!include "${uninstaller}"`)
-    return `!define DSH_UPDATER_CACHE_NAME "${this.packager.appInfo.updaterCacheDirName}"\n!define DSH_SEVENZIP_PATH "${tool}"\n!define DSH_SEVENZIP_LICENSE_DIR "${dirname(dirname(sourceTool))}"\n${await compute.call(this, adapted, ...args)}`
+    const brandDefines = renderNsisBrandDefines(activeBrand)
+    return `${brandDefines}!define DSH_UPDATER_CACHE_NAME "${this.packager.appInfo.updaterCacheDirName}"\n!define DSH_SEVENZIP_PATH "${tool}"\n!define DSH_SEVENZIP_LICENSE_DIR "${dirname(dirname(sourceTool))}"\n${await compute.call(this, adapted, ...args)}`
   }
 }
 

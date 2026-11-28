@@ -28,5 +28,14 @@ export function directoryInstallUtil(source: string): string
  */
 export function directoryUninstaller(source: string): string
 
+import type { DesktopBrand } from './desktop-brand.d.mts'
+
+/**
+ * Render optional NSIS brand `!define` overrides when packaging a non-stock Desktop brand.
+ * @param brand - Resolved Desktop brand.
+ * @returns Leading NSIS `!define` lines, or empty string for stock defaults.
+ */
+export function renderNsisBrandDefines(brand?: DesktopBrand): string
+
 /** Install the build-only adapter while retaining signed uninstaller generation. */
-export function installWindowsDirectoryInstaller(): void
+export function installWindowsDirectoryInstaller(brand?: DesktopBrand): void

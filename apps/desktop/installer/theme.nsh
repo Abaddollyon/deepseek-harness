@@ -27,6 +27,11 @@
 !define INSTALLER_DARK_CONTROL_PRESSED 0xFF45454B
 !define INSTALLER_TRACK_COLOR 0xFFE9ECF2
 !define INSTALLER_TEXT_COLORREF 0x15110F
+!define /ifndef DSH_DARK_BG "151517"
+!define /ifndef DSH_DARK_FG "FFFFFF"
+!define /ifndef DSH_DARK_BG_ARGB 0xFF151517
+!define /ifndef DSH_DARK_BG_COLORREF 0x171515
+!define /ifndef DSH_DARK_FG_COLORREF 0xFFFFFF
 
 Var InstallerTheme
 Var InstallerBgHex
@@ -46,7 +51,7 @@ Var InstallerBorder
 ; SetCtlColors accepts only compile-time colors; choose between the two native palettes.
 !macro InstallerControlColors HANDLE
     ${If} $InstallerTheme == "dark"
-        SetCtlColors ${HANDLE} FFFFFF 151517
+        SetCtlColors ${HANDLE} ${DSH_DARK_FG} ${DSH_DARK_BG}
     ${Else}
         SetCtlColors ${HANDLE} 0F1115 FFFFFF
     ${EndIf}
@@ -66,11 +71,11 @@ Function InstallerResolveTheme
         ${EndIf}
     ${EndIf}
     ${If} $InstallerTheme == "dark"
-        StrCpy $InstallerBgHex "151517"
-        StrCpy $InstallerTextHex "FFFFFF"
-        StrCpy $InstallerBgArgb 0xFF151517
-        StrCpy $InstallerBgColorref 0x171515
-        StrCpy $InstallerTextColorref 0xFFFFFF
+        StrCpy $InstallerBgHex "${DSH_DARK_BG}"
+        StrCpy $InstallerTextHex "${DSH_DARK_FG}"
+        StrCpy $InstallerBgArgb ${DSH_DARK_BG_ARGB}
+        StrCpy $InstallerBgColorref ${DSH_DARK_BG_COLORREF}
+        StrCpy $InstallerTextColorref ${DSH_DARK_FG_COLORREF}
         StrCpy $InstallerPrimary 0xFFF9FAFB
         StrCpy $InstallerPrimaryHover 0xFFE9ECF2
         StrCpy $InstallerPrimaryPressed 0xFFD4DBE9

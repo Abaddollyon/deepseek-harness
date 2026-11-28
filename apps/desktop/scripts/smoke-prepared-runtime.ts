@@ -20,7 +20,11 @@ import { verifyRuntimeArchive } from './verify-runtime-archive.ts'
  * @returns Resolves after archive integrity, payload checks, Host startup, Office conversion and teardown.
  */
 export async function smokePreparedRuntime(
-  root: string, node: string, resourcesRuntime: string, descriptor: DesktopRuntimeDescriptor,
+  root: string,
+  node: string,
+  resourcesRuntime: string,
+  descriptor: DesktopRuntimeDescriptor,
+  options?: { readonly skipOfficeSmoke?: boolean },
 ): Promise<void> {
   const cache = await mkdtemp(join(tmpdir(), 'desktop-native-smoke-'))
   const environment = { ...scrubWindowsSigningEnvironment(process.env), NODE_OPTIONS: '',
@@ -42,7 +46,8 @@ export async function smokePreparedRuntime(
       throw error
     })
     process.stdout.write(stdout)
-    await smokeDesktopRuntime(root, node, descriptor, environment, resourcesRuntime)
+    if (options === undefined) await smokeDesktopRuntime(root, node, descriptor, environment, resourcesRuntime)
+    else await smokeDesktopRuntime(root, node, descriptor, environment, resourcesRuntime, options)
   } finally {
     await rm(cache, { recursive: true, force: true })
   }

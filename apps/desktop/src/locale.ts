@@ -1,5 +1,11 @@
 /** Typed shell copy for every shipped language owned by the Electron shell. */
 
+import {
+  DEFAULT_DESKTOP_BRAND,
+  applyBrandMessageTokens,
+  type DesktopBrand,
+} from './brand-config.ts'
+
 export const en = {
   cliCommandMenu: 'Manage dsh Command…',
   cliCommandTitle: 'Manage dsh Command',
@@ -1561,30 +1567,74 @@ export interface DesktopLocale {
   readonly messages: DesktopMessages
 }
 
+/** Subset of brand fields that customize localized shell copy. */
+export type DesktopLocaleBrand = Pick<DesktopBrand, 'productName' | 'cliName' | 'messages'>
+
+/**
+ * Apply brand product/CLI token substitution and explicit message overrides over a shipped dictionary.
+ * Returns the original dictionary unchanged when no brand customization is active.
+ * @param source - Shipped Desktop locale or message dictionary.
+ * @param brand - Optional Desktop brand overlay.
+ * @returns Branded message dictionary with the complete English key set.
+ */
+export function getDesktopMessages(
+  source: DesktopLocale | DesktopMessages,
+  brand?: DesktopLocaleBrand,
+): DesktopMessages {
+  const messages = 'messages' in source && 'id' in source ? source.messages : source
+  if (brand === undefined) return messages
+  const hasTokenChange = brand.productName !== DEFAULT_DESKTOP_BRAND.productName
+    || brand.cliName !== DEFAULT_DESKTOP_BRAND.cliName
+  const hasOverrides = Object.keys(brand.messages).length > 0
+  if (!hasTokenChange && !hasOverrides) return messages
+  const result: Record<string, string> = {}
+  for (const [key, value] of Object.entries(messages)) {
+    const override = Object.hasOwn(brand.messages, key) ? brand.messages[key] : undefined
+    result[key] = override ?? applyBrandMessageTokens(value, brand)
+  }
+  return result as DesktopMessages
+}
+
+/**
+ * Apply brand copy overrides to a resolved Desktop locale.
+ * @param locale - Shipped Desktop locale.
+ * @param brand - Optional Desktop brand overlay.
+ * @returns Locale carrying branded messages, or the original locale when unbranded.
+ */
+export function applyDesktopBrandLocale(locale: DesktopLocale, brand?: DesktopLocaleBrand): DesktopLocale {
+  const messages = getDesktopMessages(locale.messages, brand)
+  return messages === locale.messages ? locale : { id: locale.id, messages }
+}
+
 /** Resolve Electron's locale to one shipped Desktop dictionary. */
-export function resolveDesktopLocale(locale: string): DesktopLocale {
+export function resolveDesktopLocale(locale: string, brand?: DesktopLocaleBrand): DesktopLocale {
   const primary = locale.toLowerCase().split('-')[0]
   if (primary !== undefined && Object.hasOwn(dictionaries, primary)) {
     const id = primary as keyof typeof dictionaries
-    return { id: id === 'zh' ? 'zh-CN' : id, messages: dictionaries[id] }
+    return applyDesktopBrandLocale({ id: id === 'zh' ? 'zh-CN' : id, messages: dictionaries[id] }, brand)
   }
-  return { id: 'en', messages: en }
+  return applyDesktopBrandLocale({ id: 'en', messages: en }, brand)
 }
 
 /**
  * Choose a built-in dictionary from the shared preference, then ordered OS languages.
  * @param preference - explicit locale.preference, or null when no language was selected.
  * @param languages - operating-system languages in preference order.
+ * @param brand - optional Desktop brand overlay applied to the selected dictionary.
  * @returns the supported dictionary, falling back to English.
  */
-export function resolveDesktopStartupLocale(preference: string | null, languages: readonly string[]): DesktopLocale {
+export function resolveDesktopStartupLocale(
+  preference: string | null,
+  languages: readonly string[],
+  brand?: DesktopLocaleBrand,
+): DesktopLocale {
   const selected = preference?.toLowerCase()
-  if (selected !== undefined && Object.hasOwn(dictionaries, selected)) return resolveDesktopLocale(selected)
+  if (selected !== undefined && Object.hasOwn(dictionaries, selected)) return resolveDesktopLocale(selected, brand)
   for (const language of languages) {
     const primary = language.toLowerCase().split('-')[0]
-    if (primary !== undefined && Object.hasOwn(dictionaries, primary)) return resolveDesktopLocale(primary)
+    if (primary !== undefined && Object.hasOwn(dictionaries, primary)) return resolveDesktopLocale(primary, brand)
   }
-  return resolveDesktopLocale('en')
+  return resolveDesktopLocale('en', brand)
 }
 
 /** Replace named placeholders in one locale-owned message. */

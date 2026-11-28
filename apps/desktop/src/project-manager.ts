@@ -1,11 +1,13 @@
 /** Desktop profile initialization and native recovery. */
 
 import {
+  cpSync,
   existsSync,
   fsyncSync,
   lstatSync,
   mkdirSync,
   openSync,
+  readdirSync,
   realpathSync,
   closeSync,
   readFileSync,
@@ -13,12 +15,13 @@ import {
   writeFileSync,
   writeSync,
 } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import {
   DESKTOP_HOST_PACKAGE,
   desktopCorePackageOverrides,
   verifyDesktopCorePackageSet,
 } from './core-package-set.ts'
+import { resolveRuntimeDesktopEdition, type DesktopRuntimeEdition } from './edition.ts'
 import type { DesktopPaths } from './paths.ts'
 import type { DesktopRelease } from './release.ts'
 import { readDesktopRuntime } from './runtime-tree.ts'
@@ -60,12 +63,16 @@ function migrateProfileSettings(projectDir: string): void {
 export class DesktopProjectManager {
   /**
    * @param paths - Electron-owned package state and reserved desktop profile paths.
-   * @param runtime - location of the bundled application runtime.
+   * @param runtime - location of the bundled application runtime and optional edition directory.
    */
   constructor(
     readonly paths: DesktopPaths,
-    readonly runtime: { readonly dsh: string },
+    readonly runtime: { readonly dsh: string; readonly editionDir?: string | undefined },
   ) {}
+
+  private resolveEdition(): DesktopRuntimeEdition | undefined {
+    return resolveRuntimeDesktopEdition(this.runtime.dsh, { editionDir: this.runtime.editionDir })
+  }
 
   /**
    * Back up the profile patch and disable third-party bundles without loading application resources.
@@ -73,7 +80,8 @@ export class DesktopProjectManager {
    * @returns Backup path after the locked profile write, or undefined if the patch was absent.
    */
   async disableAllPlugins(): Promise<string | undefined> {
-    return this.withLock(() => sanitizeProfile('dsh', this.paths.profile, WEB_PROFILE.bundles))
+    const edition = this.resolveEdition()
+    return this.withLock(() => sanitizeProfile('dsh', this.paths.profile, edition?.profileBundles ?? WEB_PROFILE.bundles))
   }
 
   /**
@@ -84,7 +92,7 @@ export class DesktopProjectManager {
       // Validation only: an unreadable or mismatched runtime descriptor stops preparation before the Host starts.
       readDesktopRuntime(this.runtime.dsh)
       migrateProfileSettings(this.paths.profile)
-      createPluginProfile(this.paths.profile)
+      createPluginProfile(this.paths.profile, this.resolveEdition())
       removeLinkProjections(this.paths.profile)
     })
   }
@@ -169,7 +177,66 @@ export function createDevelopmentProjectMetadata(projectDir: string, release: De
   writeFileSync(join(projectDir, 'pnpm-workspace.yaml'), workspaceFile(), { mode: 0o600 })
 }
 
-/** Create the first external plugin profile without running a package manager. */
-export function createPluginProfile(projectDir: string): void {
-  initProfile(projectDir, WEB_PROFILE.bundles)
+function reconcileEditionBundles(projectDir: string, editionBundles: readonly string[]): void {
+  const manifestPath = join(projectDir, 'package.json')
+  if (!existsSync(manifestPath)) return
+  const parsed: unknown = JSON.parse(readFileSync(manifestPath, 'utf8'))
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return
+  const manifest = parsed as Record<string, unknown>
+  const dsh = typeof manifest.dsh === 'object' && manifest.dsh !== null && !Array.isArray(manifest.dsh)
+    ? manifest.dsh as Record<string, unknown>
+    : {}
+  const profile = typeof dsh.profile === 'object' && dsh.profile !== null && !Array.isArray(dsh.profile)
+    ? dsh.profile as Record<string, unknown>
+    : {}
+  const current = Array.isArray(profile.bundles)
+    ? profile.bundles.filter((entry): entry is string => typeof entry === 'string')
+    : []
+  const missing = editionBundles.filter(bundle => !current.includes(bundle))
+  if (missing.length === 0) return
+  manifest.dsh = {
+    ...dsh,
+    profile: {
+      ...profile,
+      bundles: [...current, ...missing],
+    },
+  }
+  writeJson(manifestPath, manifest)
+}
+
+function syncEditionManagedSkills(projectDir: string, sourceDir: string): void {
+  if (!existsSync(sourceDir)) return
+  const skillsRoot = join(dirname(dirname(projectDir)), 'skills')
+  mkdirSync(skillsRoot, { recursive: true })
+  for (const entry of readdirSync(sourceDir, { withFileTypes: true })) {
+    const destination = join(skillsRoot, entry.name)
+    if (existsSync(destination)) continue
+    cpSync(join(sourceDir, entry.name), destination, { recursive: true })
+  }
+}
+
+/**
+ * Create the first external plugin profile without running a package manager, or non-destructively
+ * reconcile edition bundles and managed skills on subsequent boots.
+ * @param projectDir - Desktop profile directory.
+ * @param edition - Optional runtime edition overlay loaded from `resources/edition/edition.json`.
+ */
+export function createPluginProfile(projectDir: string, edition?: DesktopRuntimeEdition): void {
+  if (edition === undefined) {
+    initProfile(projectDir, WEB_PROFILE.bundles)
+    return
+  }
+  const manifestPath = join(projectDir, 'package.json')
+  const existed = existsSync(manifestPath)
+  initProfile(projectDir, edition.profileBundles)
+  if (!existed) {
+    if (edition.seedPatchPath !== undefined && existsSync(edition.seedPatchPath)) {
+      writeFileSync(join(projectDir, 'cordis.patch.yml'), readFileSync(edition.seedPatchPath, 'utf8'), { mode: 0o600 })
+    }
+  } else {
+    reconcileEditionBundles(projectDir, edition.profileBundles)
+  }
+  if (edition.managedSkillsDir !== undefined) {
+    syncEditionManagedSkills(projectDir, edition.managedSkillsDir)
+  }
 }

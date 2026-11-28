@@ -36,18 +36,33 @@ function record(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+/** Brand-aware authentication configuration for the native welcome backend. */
+export interface DesktopWelcomeBackendOptions {
+  /** Authentication mode; `pool-key` skips DeepSeek account RPCs and writes `primaryCredentialRef`. */
+  readonly authMode?: 'deepseek' | 'pool-key' | undefined
+  /** Credential reference checked and written in `pool-key` mode. */
+  readonly primaryCredentialRef?: string | undefined
+  /** Environment mapping checked for pre-configured `primaryCredentialRef`. */
+  readonly env?: NodeJS.ProcessEnv | undefined
+}
+
 /**
  * Connect the native HTTP client to the Desktop Host; every request sends `cookie` explicitly and uses no cookie jar.
  * @param hostUrl - URL of the running Desktop Host; only its origin is used.
  * @param cookie - Desktop-private authentication header for this owned Host.
  * @param send - HTTP client for Host requests.
+ * @param options - Optional brand authentication mode and primary credential reference.
  * @returns metadata reads and write-only credential operations over standard RPC.
  */
 export function connectDesktopWelcome(
   hostUrl: string,
   cookie: string,
   send: (input: string, init?: RequestInit) => Promise<Response> = fetch,
+  options: DesktopWelcomeBackendOptions = {},
 ): DesktopWelcomeBackend {
+  const poolKeyMode = options.authMode === 'pool-key'
+  const primaryCredentialRef = options.primaryCredentialRef
+  const env = options.env ?? process.env
   const origin = new URL(hostUrl).origin
   const invoke = async (
     request: { namespace: string; method: string; args: Record<string, unknown> },
@@ -72,6 +87,9 @@ export function connectDesktopWelcome(
   const settingsAndReference = async () => {
     const settings = await invoke({ namespace: 'settings', method: 'describe', args: {} })
     if (!record(settings) || !Array.isArray(settings.namespaces)) throw new Error('desktop welcome: missing settings namespaces')
+    if (poolKeyMode) {
+      return { settings: { namespaces: settings.namespaces }, ref: primaryCredentialRef }
+    }
     const official: unknown = settings.namespaces.find((item: unknown) => record(item) && item.ns === 'llm-deepseek')
     if (official === undefined) return { settings: { namespaces: settings.namespaces }, ref: undefined }
     if (!record(official) || !record(official.value) || typeof official.value.apiKeyEnv !== 'string') {
@@ -121,9 +139,11 @@ export function connectDesktopWelcome(
       Object.assign(states, batch)
     }
     if (ref !== undefined && !record(states[ref])) throw new Error('desktop welcome: missing credential metadata')
+    const envConfigured = poolKeyMode && primaryCredentialRef !== undefined
+      && (env[primaryCredentialRef]?.trim() ?? '') !== ''
     return {
-      loggedIn: (await account.state()).status === 'credential-stored',
-      hasApiKey: Object.values(states).some(value => record(value) && value.configured === true),
+      loggedIn: poolKeyMode ? false : (await account.state()).status === 'credential-stored',
+      hasApiKey: envConfigured || Object.values(states).some(value => record(value) && value.configured === true),
       writable: ref !== undefined && record(states[ref]) && states[ref].writable === true,
       localePreference: localePreference(namespaces),
       themePreference: themePreference(namespaces),
@@ -146,9 +166,22 @@ export function connectDesktopWelcome(
     async save(apiKey) {
       if (!/^[\x21-\x7e]+$/.test(apiKey)) return { ok: false }
       try {
-        const { ref } = await settingsAndReference()
+        const ref = poolKeyMode ? primaryCredentialRef : (await settingsAndReference()).ref
         if (ref === undefined) return { ok: false }
         await invoke({ namespace: 'credentials', method: 'set', args: { ref, value: apiKey } })
+        if (poolKeyMode) {
+          try {
+            await send(new URL('/api/pools/refresh', origin).href, {
+              method: 'POST',
+              redirect: 'error',
+              headers: { cookie },
+              signal: AbortSignal.timeout(3000),
+            })
+          } catch (refreshError) {
+            // Pool refresh is best-effort; storing the credential already succeeded.
+            void refreshError
+          }
+        }
         return { ok: true }
       } catch {
         // Provider diagnostics may contain credentials; the native form owns failure copy.

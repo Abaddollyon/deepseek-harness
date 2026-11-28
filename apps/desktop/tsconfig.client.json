@@ -6,6 +6,7 @@
   },
   "include": [
     "src/client",
+    "src/brand-config.ts",
     "src/welcome-api.ts",
     "src/locale.ts"
   ],

@@ -2,14 +2,20 @@ import type { AccountView, SignInAttemptId } from '@deepseek-ai/dsh-deepseek-acc
 /** Localized welcome copy and write-only credential actions. */
 
 import { contextBridge, ipcRenderer } from 'electron'
-import { resolveDesktopLocale } from './locale.ts'
+import { decodeWelcomeBrand } from './brand-config.ts'
+import { applyDesktopBrandLocale, resolveDesktopLocale } from './locale.ts'
 import { WELCOME_IPC, type WelcomeApi, type WelcomeNotice, type WelcomeSaveResult } from './welcome-api.ts'
 
-const prefix = '--dsh-welcome-locale='
-const locale = process.argv.find(argument => argument.startsWith(prefix))?.slice(prefix.length)
+const localePrefix = '--dsh-welcome-locale='
+const locale = process.argv.find(argument => argument.startsWith(localePrefix))?.slice(localePrefix.length)
 if (locale === undefined) throw new Error('desktop welcome: missing window locale')
+const brandPrefix = '--dsh-welcome-brand='
+const encodedBrand = process.argv.find(argument => argument.startsWith(brandPrefix))?.slice(brandPrefix.length)
+const brand = encodedBrand === undefined ? undefined : decodeWelcomeBrand(encodedBrand)
+const resolvedLocale = applyDesktopBrandLocale(resolveDesktopLocale(locale), brand)
 const api: WelcomeApi = {
-  ...resolveDesktopLocale(locale),
+  ...resolvedLocale,
+  ...(brand === undefined ? {} : { brand }),
   analytics: async (eventName, attributes) => {
     if (await api.analyticsEnabled()) await ipcRenderer.invoke(WELCOME_IPC.analytics, eventName, attributes)
   },
@@ -19,7 +25,7 @@ const api: WelcomeApi = {
   cancelSignIn: (id: SignInAttemptId) => ipcRenderer.invoke(WELCOME_IPC.cancel, id) as Promise<AccountView>,
   copySignInLink: (id: SignInAttemptId) => ipcRenderer.invoke(WELCOME_IPC.copyLink, id) as Promise<void>,
   onAccountState: (listener) => {
-    const receive = (_event: Electron.IpcRendererEvent, state: AccountView): void =>{  listener(state) }
+    const receive = (_event: Electron.IpcRendererEvent, state: AccountView): void => { listener(state) }
     ipcRenderer.on(WELCOME_IPC.state, receive)
     return () => { ipcRenderer.removeListener(WELCOME_IPC.state, receive) }
   },

@@ -38,6 +38,15 @@ import {
   verifyMacOSAppUpdateConfig,
   writeMacOSAppUpdateConfig,
 } from './macos-app-update-config.mjs'
+import {
+  DEFAULT_DESKTOP_BRAND,
+  hasDesktopBrandConfig,
+  resolveDesktopBrand,
+  resolveDesktopBrandResource,
+  resolveDesktopEdition,
+  stageDesktopBrand,
+  stageDesktopEdition,
+} from './desktop-brand.mjs'
 
 /**
  * Create electron-builder configuration from one release environment.
@@ -53,7 +62,12 @@ export function createElectronBuilderConfig(
   hostArch = process.arch,
   preparedRuntime = undefined,
 ) {
-  const appId = resolveDesktopAppId(env)
+  const brand = resolveDesktopBrand(env)
+  const customBrand = hasDesktopBrandConfig(env)
+  const edition = resolveDesktopEdition(env)
+  const appId = env.DSH_DESKTOP_APP_ID === undefined && customBrand
+    ? resolveDesktopAppId({ DSH_DESKTOP_APP_ID: brand.appId })
+    : resolveDesktopAppId(env)
   const targetPlatform = env.DSH_DESKTOP_TARGET_PLATFORM
   const resolvedPlatform = targetPlatform ?? hostPlatform
   const resolvedArch = env.DSH_DESKTOP_TARGET_ARCH ?? hostArch
@@ -68,8 +82,9 @@ export function createElectronBuilderConfig(
   if (skipNotarization && (unsigned || resolvedPlatform !== 'darwin')) throw new Error('Skipping notarization requires a signed macOS build')
   const packagesMacOS = targetPlatform === 'darwin' || (targetPlatform === undefined && hostPlatform === 'darwin')
   const packagesWindows = resolvedPlatform === 'win32'
-  const policy = packagesMacOS && unsigned ? undefined : resolveDesktopPolicyEnvironment(env)
-  if (resolvedPlatform === 'win32') installWindowsDirectoryInstaller()
+  const skipPolicy = unsigned && (packagesMacOS || resolvedPlatform === 'linux' || !brand.mandatoryUpdateEnabled)
+  const policy = skipPolicy ? undefined : resolveDesktopPolicyEnvironment(env)
+  if (resolvedPlatform === 'win32') installWindowsDirectoryInstaller(brand)
   const macOSSigning = packagesMacOS && !unsigned ? resolveMacOSSigningEnvironment(env) : undefined
   if (packagesMacOS && !unsigned && !skipNotarization) resolveMacOSNotarizationEnvironment(env)
   const buildPaths = desktopTargetBuildPaths(resolveDesktopBuildTarget(env, hostPlatform, hostArch), env)
@@ -78,8 +93,10 @@ export function createElectronBuilderConfig(
   let dshDestination
   let windowsCode = []
   const receiverBase = `lib/native/${resolvedPlatform}-${resolvedArch}/frame-forwarding`
+  const libreOfficeSuffix = resolvedPlatform === 'linux' ? `linux-${resolvedArch}-glibc` : `${resolvedPlatform}-${resolvedArch}`
+  const stripLibreOffice = edition?.stripLibreOffice === true
   const unpack = [`${receiverBase}.json`, '**/*.{node,dylib,dll,so,exe}', '**/*.so.*', '**/spawn-helper', '**/@vscode/ripgrep-*/bin/rg',
-    `**/node_modules/@deepseek-ai/libreoffice-kit-${resolvedPlatform}-${resolvedArch}/**/*`,
+    ...(stripLibreOffice ? [] : [`**/node_modules/@deepseek-ai/libreoffice-kit-${libreOfficeSuffix}/**/*`]),
     // LaunchServices opens the Computer Use helper as an application, so every file of its bundles stays on disk.
     // Both architectures ship: they form one notarized payload whose manifest staging verifies as a whole.
     '**/node_modules/@deepseek-ai/dsh-cua-macos/native/bin/**/*']
@@ -109,9 +126,18 @@ export function createElectronBuilderConfig(
   const productVersion = JSON.parse(readFileSync(fileURLToPath(new URL('../package.json', import.meta.url)), 'utf8')).version
   const buildVersion = resolveDesktopBuildVersion(env, productVersion)
   const packaged = resolveDesktopBuildCommit(env)
+  const stockIconWindows = fileURLToPath(new URL('../resources/icon-windows.png', import.meta.url))
+  const stockIconMacos = fileURLToPath(new URL('../resources/icon-macos.png', import.meta.url))
+  const stockTrayWindows = fileURLToPath(new URL('../resources/tray-windows.ico', import.meta.url))
+  const windowsIcon = resolveDesktopBrandResource(brand, 'icon-windows.png', stockIconWindows)
+  const macosIcon = resolveDesktopBrandResource(brand, 'icon-macos.png', stockIconMacos)
+  const linuxIcon = resolveDesktopBrandResource(brand, 'icon.png', windowsIcon)
+  const windowsTrayIcon = resolveDesktopBrandResource(brand, 'tray-windows.ico', stockTrayWindows)
+  const stagedBrandDir = join(buildPaths.root, 'brand')
+  const stagedEditionDir = join(buildPaths.root, 'edition')
   return {
     appId,
-    protocols: [{ name: 'DeepSeek Harness', schemes: ['dsh'] }],
+    protocols: [{ name: brand.productName, schemes: [brand.protocolScheme] }],
     extraMetadata: {
       dshDesktopAppId: appId,
       dshDesktopUpdateChannel: update?.channel ?? resolveDesktopUpdateChannel(env),
@@ -119,23 +145,35 @@ export function createElectronBuilderConfig(
       ...buildVersion === productVersion ? {} : { version: buildVersion },
       ...packaged === undefined ? {} : { dshBuildCommit: packaged.commit, dshBuildDirty: packaged.dirty },
     },
-    productName: 'DeepSeek Harness',
+    productName: brand.productName,
     // The default copyright uses author.name; this line names the product instead.
-    copyright: `Copyright © ${new Date().getFullYear()} \${productName}`,
+    copyright: brand.copyright !== '' ? brand.copyright : `Copyright © ${new Date().getFullYear()} \${productName}`,
     // Unsigned builds carry their own suffix so a shared file can never pass for a release artifact.
-    artifactName: `deepseek-harness-\${version}-\${os}-\${arch}${output.suffix}.\${ext}`,
+    artifactName: `${brand.artifactPrefix}-\${version}-\${os}-\${arch}${output.suffix}.\${ext}`,
     directories: { output: output.directory },
     asar: true,
     electronDist: buildPaths.electron,
     electronFuses: { runAsNode: true },
     beforeBuild: async () => {
+      if (customBrand) stageDesktopBrand(brand, stagedBrandDir)
+      if (edition !== undefined) stageDesktopEdition(edition, stagedEditionDir)
       if (resolvedPlatform !== 'win32') return true
-      await promisify(execFile)('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
+      const installerArgs = [
+        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
         fileURLToPath(new URL('./prepare-windows-installer.ps1', import.meta.url)),
-        '-OutputDirectory', join(buildPaths.root, 'installer-ui')], {
+        '-OutputDirectory', join(buildPaths.root, 'installer-ui'),
+        ...(brand.installerAssetsDir === undefined ? [] : ['-AssetsDirectory', brand.installerAssetsDir]),
+        ...(brand.chrome.darkBackground === DEFAULT_DESKTOP_BRAND.chrome.darkBackground
+          ? []
+          : ['-DarkBackground', brand.chrome.darkBackground]),
+      ]
+      await promisify(execFile)('powershell.exe', installerArgs, {
         env: scrubWindowsSigningEnvironment(env), windowsHide: true,
       })
-      await writeFile(join(buildPaths.root, 'installer-ui', 'strings.nsh'), renderInstallerStrings(readInstallerLocales()), 'utf8')
+      const renderedStrings = brand.productName === DEFAULT_DESKTOP_BRAND.productName
+        ? renderInstallerStrings(readInstallerLocales())
+        : renderInstallerStrings(readInstallerLocales(), { productName: brand.productName })
+      await writeFile(join(buildPaths.root, 'installer-ui', 'strings.nsh'), renderedStrings, 'utf8')
       if (windowsSigner !== undefined) {
         await windowsSigner({ path: join(buildPaths.root, 'installer-ui', 'window-frame.dll'), hash: 'sha256', isNest: false })
       }
@@ -165,17 +203,19 @@ export function createElectronBuilderConfig(
     asarUnpack: unpack,
     extraResources: [
       { from: buildPaths.runtime, to: 'runtime' },
-      { from: fileURLToPath(new URL('../resources/icon-windows.png', import.meta.url)), to: 'icon.png' },
+      { from: resolvedPlatform === 'linux' ? linuxIcon : windowsIcon, to: 'icon.png' },
       // Windows tray bitmaps; macOS keeps the Dock and ships no menu bar icon.
-      ...(packagesWindows ? [{ from: fileURLToPath(new URL('../resources/tray-windows.ico', import.meta.url)), to: 'tray.ico' }] : []),
+      ...(packagesWindows ? [{ from: windowsTrayIcon, to: 'tray.ico' }] : []),
+      ...(customBrand ? [{ from: stagedBrandDir, to: 'brand' }] : []),
+      ...(edition !== undefined ? [{ from: stagedEditionDir, to: 'edition' }] : []),
     ],
     mac: {
-      icon: fileURLToPath(new URL('../resources/icon-macos.png', import.meta.url)),
+      icon: macosIcon,
       category: 'public.app-category.developer-tools',
       // macOS matches the application locale against this bundle, not Electron Framework resources.
       extendInfo: {
         CFBundleLocalizations: ['en', 'zh_CN', 'ja', 'es', 'fr', 'de', 'ru', 'pt'],
-        NSMicrophoneUsageDescription: 'DeepSeek Harness uses your microphone to transcribe speech into message drafts.',
+        NSMicrophoneUsageDescription: `${brand.productName} uses your microphone to transcribe speech into message drafts.`,
       },
       // Ad-hoc signing keeps the modified Electron executable runnable without a Developer ID.
       identity: unsigned ? '-' : macOSSigning?.signingIdentity,
@@ -195,10 +235,12 @@ export function createElectronBuilderConfig(
     },
     beforePack: async context => {
       await verifySharedTextureAddons(fileURLToPath(new URL('..', import.meta.url)), { platform: resolvedPlatform, arch: resolvedArch })
-      const office = await officePackageDirectories(buildPaths.dsh, { platform: resolvedPlatform, arch: resolvedArch })
-      const patterns = office.map(directory => `**/${relative(buildPaths.dsh, directory).split(sep).join('/')}/**/*`)
-      const existing = context.packager.config.asarUnpack ?? []
-      context.packager.config.asarUnpack = [...(typeof existing === 'string' ? [existing] : existing), ...patterns]
+      if (!stripLibreOffice) {
+        const office = await officePackageDirectories(buildPaths.dsh, { platform: resolvedPlatform, arch: resolvedArch })
+        const patterns = office.map(directory => `**/${relative(buildPaths.dsh, directory).split(sep).join('/')}/**/*`)
+        const existing = context.packager.config.asarUnpack ?? []
+        context.packager.config.asarUnpack = [...(typeof existing === 'string' ? [existing] : existing), ...patterns]
+      }
       if (packagesWindows) windowsCode = await prepareWindowsAsarUnpack(context, buildPaths.dsh)
       if (windowsSigner !== undefined) {
         primaryRuntimeDestination = join(context.appOutDir, 'resources', 'runtime', 'primary-runtime')
@@ -249,7 +291,7 @@ export function createElectronBuilderConfig(
       )
     },
     win: {
-      icon: fileURLToPath(new URL('../resources/icon-windows.png', import.meta.url)),
+      icon: windowsIcon,
       forceCodeSigning: !unsigned,
       signtoolOptions: {
         sign: windowsSigner,
@@ -261,6 +303,15 @@ export function createElectronBuilderConfig(
     linux: {
       category: 'Development',
       target: ['AppImage'],
+      icon: linuxIcon,
+      executableName: brand.executableName,
+      desktop: {
+        entry: {
+          Name: brand.productName,
+          StartupWMClass: brand.executableName,
+          MimeType: `x-scheme-handler/${brand.protocolScheme};`,
+        },
+      },
     },
     nsis: {
       uninstallDisplayName: '${productName}',

@@ -1,6 +1,7 @@
 ﻿<# Remove only owned registrations; independently failed operations leave a diagnostic report. #>
 param([Parameter(Mandatory)][string]$Directory,
     [string]$ExecutableName = 'DeepSeek Harness.exe',
+    [string]$CliName = 'dsh',
     [Parameter(Mandatory)][string]$EnvironmentKey,
     [Parameter(Mandatory)][string]$OwnerKey,
     [Parameter(Mandatory)][string]$ProtocolKey,
@@ -19,9 +20,9 @@ $failures = [Collections.Generic.List[string]]::new()
 try {
     if (-not $MutexName -or $MutexName -eq 'default') {
         $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-        $MutexName = 'Global\DeepSeekHarness.Command.' + $sid
+        $MutexName = if ($OwnerKey -eq 'Software\DeepSeekHarness\Command') { 'Global\DeepSeekHarness.Command.' + $sid } else { 'Global\' + ($OwnerKey -replace '[^A-Za-z0-9._-]', '.') + '.' + $sid }
     }
-    $options = @{ EnvironmentKey=$EnvironmentKey; OwnerKey=$OwnerKey; MachinePath=''; MutexName=$MutexName }
+    $options = @{ EnvironmentKey=$EnvironmentKey; OwnerKey=$OwnerKey; MachinePath=''; MutexName=$MutexName; CliName=$CliName }
     $command = Join-Path $Directory 'resources\runtime\cli\bin'
     $state = Invoke-DshCommandPath -Request @{operation='inspect'; directory=$command} @options
     if ($UnownedOnly) {

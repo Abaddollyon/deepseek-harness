@@ -341,3 +341,51 @@ body {
 .actions .welcome-loading { color: inherit; }
 
 .auth-waiting .copy-link:disabled { cursor: default; }
+
+/* Dark-only and DataRaven brand palettes applied via document dataset attributes. */
+html[data-dark-only='true'] body {
+  color-scheme: dark;
+  --welcome-tint: #0c0d0f;
+  --dsw-alias-label-primary: #e7e4dc;
+  --dsw-alias-label-secondary: #b4b0a6;
+  --dsw-alias-label-tertiary: #7c7970;
+  --dsw-alias-label-caption: #7c7970;
+  --dsw-alias-label-primary-inverted: #0c0d0f;
+  --dsw-alias-button-elevated-fill: #17181c;
+  --dsw-alias-button-floating-hover: #1e2026;
+  --dsw-alias-border-l2: #22242a;
+  --dsw-alias-border-l4: #2d2f37;
+}
+
+html[data-brand='raven'] body {
+  color-scheme: dark;
+  --welcome-tint: #0c0d0f;
+  --dsw-alias-label-primary: #e7e4dc;
+  --dsw-alias-label-secondary: #b4b0a6;
+  --dsw-alias-label-tertiary: #7c7970;
+  --dsw-alias-label-caption: #7c7970;
+  --dsw-alias-label-primary-inverted: #0c0d0f;
+  --dsw-alias-brand-primary: #f9b64f;
+  --dsw-alias-button-primary-hover: #fbca7a;
+  --dsw-alias-button-elevated-fill: #17181c;
+  --dsw-alias-button-floating-hover: #1e2026;
+  --dsw-alias-border-l2: #22242a;
+  --dsw-alias-border-l4: #2d2f37;
+}
+
+html[data-brand='raven'] .brand {
+  object-fit: contain;
+}
+
+html[data-brand='raven'] .key-field input {
+  background: #111215;
+}
+
+html[data-brand='raven'] .key-field input:focus {
+  border-color: #63d6f1;
+  box-shadow: 0 0 0 2px rgba(99, 214, 241, 0.22);
+}
+
+html[data-brand='raven'] .actions button:focus-visible {
+  outline-color: #63d6f1;
+}
