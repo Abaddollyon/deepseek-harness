@@ -5,7 +5,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { unsupportedModel, unsupportedInbox } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { Session, type SessionId } from '@deepseek-ai/dsh-session'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { BrowserSessionError, SessionResources } from '../src/index.ts'
+import { BrowserSessionError, DEFAULT_IDLE_TIMEOUT_MS, SessionResources } from '../src/index.ts'
 import type { BrowserSessionErrorCode } from '../src/index.ts'
 import { brandString } from '@deepseek-ai/dsh-brand'
 
@@ -339,6 +339,74 @@ describe('Session browser resource ownership', () => {
     await expect(resources.get(b.agent)).rejects.toMatchObject(browserError('BROWSER_LOCKED', 'already reserved'))
     await expect(resources.dispose()).rejects.toMatchObject(browserError('BROWSER_CLEANUP_FAILED', 'browser cleanup failed'))
     await expect(resources.get(b.agent)).rejects.toMatchObject(browserError('BROWSER_OWNER_NOT_LIVE', 'not a live browser owner'))
+  })
+
+  it('reaps an idle resource after idleTimeoutMs and transparently re-acquires on the next call', async () => {
+    expect(DEFAULT_IDLE_TIMEOUT_MS).toBe(10 * 60_000)
+    const { ctx, owner } = await fixture()
+    const a = await owner('idle-reap')
+    let generation = 0
+    const closed: number[] = []
+    const resources = new SessionResources(ctx, {
+      label: 'idle-test',
+      exclusive: false,
+      idleTimeoutMs: 40,
+      open: async () => {
+        const id = ++generation
+        return { value: id, close: async () => { closed.push(id) } }
+      },
+    })
+    expect(await resources.run(a.agent, new AbortController().signal, async value => value)).toBe(1)
+    await vi.waitFor(() => { expect(closed).toEqual([1]) }, { timeout: 2000 })
+    expect(await resources.run(a.agent, new AbortController().signal, async value => value)).toBe(2)
+    await resources.dispose()
+    expect(closed).toEqual([1, 2])
+  })
+
+  it('resets the idle timer on every call, skips active operations, and uses custom reap hooks', async () => {
+    const { ctx, owner } = await fixture()
+    const a = await owner('idle-reset')
+    const reaped = vi.fn(async () => {})
+    const closed = vi.fn(async () => {})
+    const resources = new SessionResources(ctx, {
+      label: 'idle-custom',
+      exclusive: false,
+      idleTimeoutMs: 60,
+      open: async () => ({ value: 'handle', reap: reaped, close: closed }),
+    })
+    const entered = Promise.withResolvers<undefined>()
+    const release = Promise.withResolvers<undefined>()
+    const longOp = resources.run(a.agent, new AbortController().signal, async () => {
+      entered.resolve(undefined)
+      await release.promise
+      return 'done'
+    })
+    await entered.promise
+    await new Promise(resolve => setTimeout(resolve, 90))
+    expect(reaped).not.toHaveBeenCalled()
+    release.resolve(undefined)
+    expect(await longOp).toBe('done')
+    await vi.waitFor(() => { expect(reaped).toHaveBeenCalledTimes(1) }, { timeout: 2000 })
+    expect(closed).not.toHaveBeenCalled()
+    await resources.dispose()
+    expect(closed).toHaveBeenCalledTimes(1)
+  })
+
+  it('disables idle reaping when idleTimeoutMs is 0 and rejects invalid values', async () => {
+    const { ctx, owner } = await fixture()
+    expect(() => new SessionResources(ctx, {
+      label: 'bad-idle', exclusive: false, idleTimeoutMs: -1, open: async () => ({ value: 1, close: async () => {} }),
+    })).toThrow(RangeError)
+    const a = await owner('idle-disabled')
+    const reaped = vi.fn(async () => {})
+    const resources = new SessionResources(ctx, {
+      label: 'no-idle', exclusive: false, idleTimeoutMs: 0,
+      open: async () => ({ value: 1, reap: reaped, close: async () => {} }),
+    })
+    await resources.run(a.agent, new AbortController().signal, async value => value)
+    await new Promise(resolve => setTimeout(resolve, 40))
+    expect(reaped).not.toHaveBeenCalled()
+    await resources.dispose()
   })
 })
 

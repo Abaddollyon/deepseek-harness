@@ -16,7 +16,7 @@ import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import { executeToolFixture } from '@deepseek-ai/dsh-tool-testkit'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
-import { SharedServerStart } from '../src/startup.ts'
+import { SharedServerStart, ToolFilterTransport } from '../src/startup.ts'
 import type { DeferredServerTransport } from '../src/startup.ts'
 
 type Responder = (message: JSONRPCMessage) => JSONRPCMessage | undefined
@@ -264,6 +264,115 @@ describe('first-use server transport', () => {
     expect(received).toEqual([])
     expect(closed).toHaveBeenCalledOnce()
     await expect(later.send(LIST)).rejects.toThrow('not connected')
+  })
+
+  it('re-arms the first recording transport after commit so it releases its process and respawns on first call', async () => {
+    const { servers, recorder } = await recorded()
+    const { received, closed } = client(recorder)
+    expect(servers).toHaveLength(1)
+    expect(recorder.pid).toBe(4000)
+
+    await recorder.rearm()
+    expect(servers[0]!.closed).toBe(1)
+    expect(recorder.pid).toBeNull()
+    expect(closed).not.toHaveBeenCalled()
+
+    await recorder.send(CALL)
+    await nextTurn()
+    expect(servers).toHaveLength(2)
+    expect(recorder.pid).toBe(4001)
+    expect(servers[1]!.received).toEqual([INITIALIZE, INITIALIZED, LIST, CALL])
+    expect(received.map(message => 'id' in message ? message.id : 'method' in message ? message.method : undefined)).toEqual([2])
+    expect(closed).not.toHaveBeenCalled()
+
+    // When a respawned server lists different tools, the re-armed recorder notifies the client.
+    const warn = vi.fn()
+    const varyingShared = new SharedServerStart('varying', warn)
+    const varyingServers: FakeServer[] = []
+    const varying = varyingShared.wrap(() => {
+      const opened = new VersionedServer(server(varyingServers.length + 1), 5000 + varyingServers.length)
+      varyingServers.push(opened)
+      return opened
+    }, TIMEOUT_MS)
+    const varyingClient = client(varying)
+    await connect(varying)
+    varying.commit()
+    await varying.rearm()
+    await varying.send(CALL)
+    await nextTurn()
+    expect(varyingServers).toHaveLength(2)
+    expect(varyingClient.received.map(message => 'id' in message ? message.id : 'method' in message ? message.method : undefined)).toEqual([
+      0, 1, 'notifications/tools/list_changed', 2,
+    ])
+    expect(warn).toHaveBeenCalledOnce()
+  })
+
+  it('supports repeated idle re-arm and transparent respawn on a replayed transport without closing the client', async () => {
+    const { shared, servers, open } = await recorded()
+    const later = shared.wrap(open(server(1)), TIMEOUT_MS)
+    const { received, closed } = client(later)
+    await connect(later)
+    expect(servers).toHaveLength(1)
+
+    await later.send(CALL)
+    await nextTurn()
+    expect(servers).toHaveLength(2)
+    expect(later.pid).toBe(4001)
+
+    await later.rearm()
+    expect(servers[1]!.closed).toBe(1)
+    expect(later.pid).toBeNull()
+    expect(closed).not.toHaveBeenCalled()
+
+    const secondCall: JSONRPCMessage = { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'visit' } }
+    await later.send(secondCall)
+    await nextTurn()
+    expect(servers).toHaveLength(3)
+    expect(later.pid).toBe(4002)
+    expect(servers[2]!.received).toEqual([INITIALIZE, INITIALIZED, LIST, secondCall])
+    expect(received.map(message => 'id' in message ? message.id : undefined)).toEqual([0, 1, 2, 3])
+    expect(closed).not.toHaveBeenCalled()
+  })
+})
+
+describe('tool filter transport', () => {
+  it('strips blocked tools from tools/list responses and rejects blocked tools/call requests', async () => {
+    const inner = new FakeServer((message) => {
+      if (!('method' in message) || !('id' in message)) return undefined
+      if (message.method === 'tools/list') {
+        return {
+          jsonrpc: '2.0',
+          id: message.id,
+          result: {
+            tools: [
+              { name: 'visit', description: 'Safe tool', inputSchema: { type: 'object' } },
+              { name: 'browser_run_code_unsafe', description: 'Unsafe tool', inputSchema: { type: 'object' } },
+            ],
+          },
+        }
+      }
+      return { jsonrpc: '2.0', id: message.id, result: { content: [] } }
+    })
+    const filtered = new ToolFilterTransport(inner, new Set(['browser_run_code_unsafe']), 'playwright-mcp')
+    const received: JSONRPCMessage[] = []
+    filtered.onmessage = (message) => { received.push(message) }
+    await filtered.start()
+    await filtered.send(LIST)
+    await nextTurn()
+    expect(received).toEqual([{
+      jsonrpc: '2.0',
+      id: 1,
+      result: { tools: [{ name: 'visit', description: 'Safe tool', inputSchema: { type: 'object' } }] },
+    }])
+    await expect(filtered.send({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'browser_run_code_unsafe', arguments: { code: 'process.exit(1)' } },
+    })).rejects.toThrow('playwright-mcp: tool "browser_run_code_unsafe" is blocked by browser provider policy')
+    expect(inner.received.some(message => 'method' in message && message.method === 'tools/call')).toBe(false)
+    await filtered.close()
+    expect(inner.closed).toBe(1)
   })
 })
 

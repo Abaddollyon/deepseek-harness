@@ -9,7 +9,7 @@
  * `sidebar.workspaces.session.row.action` list. Session and Workspace
  * hover cards are suppressed while their menu is open.
  */
-import { useEffect, useId, useRef } from 'react'
+import { memo, useEffect, useId, useRef } from 'react'
 import clsx from 'clsx'
 import type { PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots/client'
 import {
@@ -186,12 +186,12 @@ interface ProjectRowActions {
  * @param props.t - the browser root's locale seat.
  * @returns the row element.
  */
-export function ProjectRowItem(props: ProjectRowItemProps) {
+export const ProjectRowItem = memo(function ProjectRowItem(props: ProjectRowItemProps) {
   const workspaceId = props.group.workspaceId
   return workspaceId === undefined
     ? <UngroupedProjectRow {...props} />
     : <WorkspaceProjectRow {...props} workspaceId={workspaceId} />
-}
+})
 
 /** The ungrouped bucket's header: no Workspace resource, so starting a Session there asks the global resource. */
 function UngroupedProjectRow(props: ProjectRowItemProps) {
@@ -539,7 +539,7 @@ export function SearchResultItem({
  * @param props.t - the browser root's locale seat.
  * @returns the session row.
  */
-export function SessionNodeItem({
+export const SessionNodeItem = memo(function SessionNodeItem({
   node, currentId, now, onOpen, onRenameRequest, renderSlot, renderFactorySlot, useContextMenuOpener,
   useContextMenu, onReveal, drag, home, useSessionAccess, t,
 }: {
@@ -729,4 +729,4 @@ export function SessionNodeItem({
       copiedLabel={t('hover.copied')}
     />
   )
-}
+})

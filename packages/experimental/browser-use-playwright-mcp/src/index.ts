@@ -18,6 +18,9 @@ export type Config = BrowserMcpConfig
 /** Validate the launch or attachment configuration before activation. */
 export const Config: typeof BrowserMcpConfig = BrowserMcpConfig
 
+/** Upstream Playwright MCP tools hard-blocked from discovery and invocation. */
+const BLOCKED_TOOLS = ['browser_run_code_unsafe'] as const
+
 /**
  * Expose Playwright's upstream tools in each live Session's scope.
  * The pinned npm server runs under the current Node executable; browser state is not persisted by DSH.
@@ -32,7 +35,13 @@ export function apply(ctx: Context, config: Config): void {
   const env = Object.fromEntries(Object.keys(process.env)
     .filter(key => key.toUpperCase().startsWith('PLAYWRIGHT_MCP_'))
     .map(key => [key, '']))
-  const args = [cli, '--browser', 'chromium']
+  const args = [
+    cli,
+    '--browser', 'chromium',
+    '--codegen', 'none',
+    '--console-level', 'error',
+    '--viewport-size', '1280x720',
+  ]
   if (config.mode === 'attach') {
     args.push('--cdp-endpoint', config.endpoint)
   } else {
@@ -47,6 +56,7 @@ export function apply(ctx: Context, config: Config): void {
     command: process.execPath,
     args,
     env,
+    blockedTools: BLOCKED_TOOLS,
     ...config.toolCallTimeoutMs === undefined ? {} : { toolCallTimeoutMs: config.toolCallTimeoutMs },
   })
 }

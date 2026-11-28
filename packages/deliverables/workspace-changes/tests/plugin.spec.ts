@@ -212,6 +212,11 @@ describe('workspace-changes in a repository', () => {
     startTurn(session, 1)
     await ctx.serial('agent/turn-stopping', { agent, turn: 1, signal })
     expect(changes(ctx, session)).toEqual([])
+    await ctx.waterfall(
+      'tools/pre-execute',
+      { agent, name: 'bash', arguments: { command: 'x' } } as never,
+      () => Promise.resolve(undefined as never),
+    )
     await writeFile(join(cwd, 'one.txt'), '1\n')
     toolCall(session, 1, 'bash', { command: 'x' })
     await ctx.serial('agent/turn-stopping', { agent, turn: 7, signal })
@@ -328,6 +333,62 @@ describe('workspace-changes in a repository', () => {
     await ctx.plugin(LocalFileSystem)
     await expect(ctx.plugin(WorkspaceChanges, { maxFiles: 0 } as WorkspaceChanges.Config)).rejects.toThrow('positive integer maxFiles')
     await expect(ctx.plugin(WorkspaceChanges, { diffTimeoutMs: 1.5 } as WorkspaceChanges.Config)).rejects.toThrow('positive integer diffTimeoutMs')
+  })
+
+  it('skips git snapshots on pure Q&A and read-only tool turns, and snapshots lazily before mutating or unknown tools', async () => {
+    const cwd = await repository()
+    const { ctx } = await boot()
+    const spawn = vi.spyOn(ctx.subprocess, 'spawn')
+    const session = ctx.sessions.create(brandString<SessionId>('lazy-baseline'), { meta: { cwd } })
+    const agent = { session } as never
+
+    // Pure Q&A turn: no tools, zero git subprocesses.
+    startTurn(session, 1)
+    await ctx.serial('agent/turn-stopping', { agent, turn: 1, signal })
+    endTurn(session, 1)
+    await settle(ctx, session)
+    expect(changes(ctx, session)).toEqual([])
+    expect(spawn).not.toHaveBeenCalled()
+
+    // Read-only tool turn (including str_replace_editor view): zero git subprocesses.
+    startTurn(session, 2)
+    for (const [name, args] of [
+      ['read', { file_path: 'a.txt' }],
+      ['glob', { pattern: '*.txt' }],
+      ['grep', { pattern: 'l1' }],
+      ['str_replace_editor', { command: 'view', path: 'a.txt' }],
+    ] as const) {
+      await ctx.waterfall('tools/pre-execute', { agent, name, arguments: args } as never, () => Promise.resolve(undefined as never))
+      toolCall(session, 2, name, args)
+    }
+    await ctx.serial('agent/turn-stopping', { agent, turn: 2, signal })
+    endTurn(session, 2)
+    await settle(ctx, session)
+    expect(changes(ctx, session)).toEqual([])
+    expect(spawn).not.toHaveBeenCalled()
+
+    // Read-only tool followed by an unknown custom tool: baseline triggers lazily right before the custom tool.
+    startTurn(session, 3)
+    await ctx.waterfall(
+      'tools/pre-execute',
+      { agent, name: 'read', arguments: { file_path: 'a.txt' } } as never,
+      () => Promise.resolve(undefined as never),
+    )
+    toolCall(session, 3, 'read', { file_path: 'a.txt' })
+    expect(spawn).not.toHaveBeenCalled()
+    await ctx.waterfall(
+      'tools/pre-execute',
+      { agent, name: 'custom_plugin_mutator', arguments: {} } as never,
+      () => Promise.resolve(undefined as never),
+    )
+    expect(spawn).toHaveBeenCalled()
+    await writeFile(join(cwd, 'custom.txt'), 'created by custom tool\n')
+    toolCall(session, 3, 'custom_plugin_mutator', {})
+    endTurn(session, 3)
+    await settle(ctx, session)
+    expect(changes(ctx, session).map(summary => [summary.turn, summary.files.map(file => file.display)])).toEqual([
+      [3, ['custom.txt']],
+    ])
   })
 })
 

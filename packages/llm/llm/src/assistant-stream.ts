@@ -95,6 +95,41 @@ function safeGap(previous: number, next: number): number | undefined {
   return Number.isSafeInteger(gap) && previous + gap === next ? gap : undefined
 }
 
+function fastFlatDeltaChunk(raw: unknown): StreamChunk | undefined {
+  if (typeof raw !== 'object' || raw === null) return undefined
+  const proto: unknown = Object.getPrototypeOf(raw)
+  if (proto !== Object.prototype && proto !== null) return undefined
+  const record = raw as Record<string, unknown>
+  const type = record.type
+  if (type !== 'text-delta' && type !== 'reasoning-delta' && type !== 'tool-call-delta') return undefined
+  if (Object.getOwnPropertySymbols(raw).length !== 0) return undefined
+  const keys = Object.keys(raw)
+  if (Object.getOwnPropertyNames(raw).length !== keys.length) return undefined
+  if (!Object.hasOwn(raw, 'type') || !Object.hasOwn(raw, 'index')) return undefined
+  const index = record.index
+  if (typeof index !== 'number' || !Number.isSafeInteger(index) || index < 0 || Object.is(index, -0)) return undefined
+  if (type === 'text-delta' || type === 'reasoning-delta') {
+    if (keys.length !== 3 || !Object.hasOwn(raw, 'text')) return undefined
+    const text = record.text
+    if (typeof text !== 'string') return undefined
+    return Object.freeze({ type, index, text })
+  }
+  const hasName = Object.hasOwn(raw, 'name')
+  if (keys.length !== (hasName ? 5 : 4) || !Object.hasOwn(raw, 'id') || !Object.hasOwn(raw, 'argumentsDelta')) {
+    return undefined
+  }
+  const id = record.id
+  const argumentsDelta = record.argumentsDelta
+  if (typeof id !== 'string' || typeof argumentsDelta !== 'string') return undefined
+  const toolCallId = id as ToolCallId
+  if (hasName) {
+    const name = record.name
+    if (typeof name !== 'string') return undefined
+    return Object.freeze({ type, index, id: toolCallId, name, argumentsDelta })
+  }
+  return Object.freeze({ type, index, id: toolCallId, argumentsDelta })
+}
+
 /** Incrementally compacts one attempt without retaining a second raw-chunk list. */
 export class AssistantStreamAccumulator {
   private readonly records: MutableRecord[] = []
@@ -106,14 +141,17 @@ export class AssistantStreamAccumulator {
    */
   push(value: TimedStreamChunk): TimedStreamChunk {
     const time = safeTime(value.time)
-    const chunk = snapshotChunk(value.chunk)
-    const timed = deepFreeze({ time, chunk })
+    const fastChunk = fastFlatDeltaChunk(value.chunk)
+    const chunk = fastChunk ?? snapshotChunk(value.chunk)
+    const timed = fastChunk !== undefined ? Object.freeze({ time, chunk }) : deepFreeze({ time, chunk })
     const previous = this.records.at(-1)
     switch (chunk.type) {
       case 'text-delta':
       case 'reasoning-delta': {
-        safeIndex(chunk.index, chunk.type)
-        if (typeof chunk.text !== 'string') throw new TypeError(`${chunk.type} text must be a string`)
+        if (fastChunk === undefined) {
+          safeIndex(chunk.index, chunk.type)
+          if (typeof chunk.text !== 'string') throw new TypeError(`${chunk.type} text must be a string`)
+        }
         const type = chunk.type === 'text-delta' ? 'text-chunks' : 'reasoning-chunks'
         const gap = previous !== undefined && previous.type === type ? safeGap(previous.lastTime, time) : undefined
         if (previous !== undefined && previous.type === type && previous.index === chunk.index && gap !== undefined) {
@@ -126,13 +164,15 @@ export class AssistantStreamAccumulator {
         return timed
       }
       case 'tool-call-delta': {
-        safeIndex(chunk.index, chunk.type)
-        if (typeof chunk.id !== 'string') throw new TypeError('tool-call-delta id must be a string')
-        if (Object.hasOwn(chunk, 'name') && typeof chunk.name !== 'string') {
-          throw new TypeError('tool-call-delta name must be a string')
-        }
-        if (typeof chunk.argumentsDelta !== 'string') {
-          throw new TypeError('tool-call-delta argumentsDelta must be a string')
+        if (fastChunk === undefined) {
+          safeIndex(chunk.index, chunk.type)
+          if (typeof chunk.id !== 'string') throw new TypeError('tool-call-delta id must be a string')
+          if (Object.hasOwn(chunk, 'name') && typeof chunk.name !== 'string') {
+            throw new TypeError('tool-call-delta name must be a string')
+          }
+          if (typeof chunk.argumentsDelta !== 'string') {
+            throw new TypeError('tool-call-delta argumentsDelta must be a string')
+          }
         }
         if (chunk.id.length === 0 || chunk.name === '') {
           this.records.push({ type: 'chunk', time, chunk })

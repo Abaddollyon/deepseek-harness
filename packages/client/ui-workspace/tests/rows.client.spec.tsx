@@ -1582,3 +1582,54 @@ it.each([['未命名', t], ['Untitled', tEn]])('labels unnamed search results as
   fireEvent.click(screen.getByText(label))
   expect(onOpen).toHaveBeenCalledWith(result.id)
 })
+
+it('skips re-rendering memoized ProjectRowItem and SessionNodeItem when props stay referentially equal', () => {
+  const group: GroupNode = {
+    key: 'memo-ws', workspaceId: wid('memo-ws'), cwd: '/projects/memo-ws', createdAt: 0, label: 'Memo WS',
+    sessionCount: 1, expanded: true, containsCurrent: false, sessions: [],
+  }
+  const node: SessionNode = {
+    id: sid('memo-session'), title: 'Memo Session', blank: false, running: false,
+    runningSubagentCount: 0, completed: false, failed: false, updatedAt: 0, pinned: false, archived: false,
+  }
+  const onToggle = vi.fn()
+  const onCreate = vi.fn()
+  const onOpen = vi.fn()
+  const onRenameRequest = vi.fn()
+  const useContextMenu = contextMenuHook()
+  const useContextMenuOpener = <S,>(select: (opener: string | null) => S): S => select(null)
+  const useWorkspaceAccess = vi.fn(() => true)
+  const useRemoteAccess = vi.fn(() => true)
+  const useSessionAccess = vi.fn(() => true)
+  const renderFactorySlot = renderMenuButton
+  const renderSlot = renderNoRowEntries
+
+  const projectProps = {
+    group, onToggle, onCreate, t, useContextMenu, useContextMenuOpener,
+    useWorkspaceAccess, useRemoteAccess, renderFactorySlot,
+  }
+  const sessionProps = {
+    node, currentId: undefined, now: 0, onOpen, onRenameRequest, t,
+    useContextMenu, useContextMenuOpener, useSessionAccess, renderFactorySlot, renderSlot,
+  }
+
+  const view = render(
+    <>
+      <ProjectRowItemComponent {...projectProps} />
+      <SessionNodeItemComponent {...sessionProps} />
+    </>,
+  )
+  const workspaceCallsAfterMount = useWorkspaceAccess.mock.calls.length
+  const sessionCallsAfterMount = useSessionAccess.mock.calls.length
+  expect(workspaceCallsAfterMount).toBeGreaterThan(0)
+  expect(sessionCallsAfterMount).toBeGreaterThan(0)
+
+  view.rerender(
+    <>
+      <ProjectRowItemComponent {...projectProps} />
+      <SessionNodeItemComponent {...sessionProps} />
+    </>,
+  )
+  expect(useWorkspaceAccess).toHaveBeenCalledTimes(workspaceCallsAfterMount)
+  expect(useSessionAccess).toHaveBeenCalledTimes(sessionCallsAfterMount)
+})

@@ -57,6 +57,65 @@ export const Config: z<Config> = z.object({
   diffTimeoutMs: z.number().default(100),
 })
 
+/**
+ * Tools guaranteed never to mutate workspace files. Any tool outside this set
+ * (including unknown, custom, or MCP tools) defaults to potentially mutating so
+ * baseline snapshots and turn-end diffs are never missed.
+ */
+const READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
+  'read',
+  'read_image',
+  'glob',
+  'grep',
+  'lsp',
+  'web_search',
+  'web_fetch',
+  'tool_search',
+  'ask_user_question',
+  'cordis_inspect',
+  'list_session',
+  'list_workspace',
+  'session_event_read',
+  'session_event_search',
+  'session_event_trace',
+  'session_search',
+  'session_trace',
+  'list_agents',
+  'list_subagent_models',
+  'job_list',
+  'terminal_list',
+  'terminal_read',
+  'user_terminal_list',
+  'user_terminal_read',
+  'get_goal',
+  'schedule_list',
+  'schedule_view',
+  'team_task_list',
+  'team_task_get',
+  'im_history',
+  'im_members',
+  'im_read',
+  'im_read_file',
+  'im_read_image',
+  'list_mcp_resources',
+  'list_mcp_resource_templates',
+  'read_mcp_resource',
+  'load_workspace_dependencies',
+  'present',
+  'skill',
+  'todo_write',
+])
+
+/** Whether one tool call is proven read-only with respect to workspace files. */
+function isReadOnlyTool(name: unknown, args: unknown): boolean {
+  if (typeof name !== 'string') return false
+  if (READ_ONLY_TOOLS.has(name)) return true
+  if (name === 'str_replace_editor' && typeof args === 'object' && args !== null) {
+    return (args as { command?: unknown }).command === 'view'
+  }
+  return false
+}
+
 /** The original directory of a summarized Session: a top-level Session with a recorded directory. */
 function eligible(session: Session): string | undefined {
   const { cwd, origin, delegationDepth } = session.header
@@ -136,7 +195,7 @@ export function apply(ctx: Context, config: Config): void {
     if (recorder === undefined) {
       // The Session's directory now; `workspace-root/change` events report later moves.
       recorder = new TurnRecorder(session, ctx.get('workingDirectory')?.get(session) ?? original, {
-        git: gitRunner(), tempRoot: tmpdir(), maxFiles: config.maxFiles,
+        git: gitRunner, tempRoot: tmpdir(), maxFiles: config.maxFiles,
         maxFileBytes: config.maxFileBytes, diffTimeoutMs: config.diffTimeoutMs,
         warn: (message) => { ctx.logger.warn(message) },
       })
@@ -185,6 +244,7 @@ export function apply(ctx: Context, config: Config): void {
     const recorder = session === undefined ? undefined : recorders.get(session)
     if (recorder !== undefined) {
       mutations.set(exec, recorder)
+      if (!isReadOnlyTool(exec.name, exec.arguments)) recorder.prepareForMutation()
       await recorder.settled()
     }
     return next()

@@ -13,24 +13,51 @@ afterEach(() => {
   vi.unstubAllEnvs()
 })
 
-it('uses the pinned Playwright executable with isolated Chromium launch settings', () => {
+it('uses the pinned Playwright executable with isolated Chromium launch settings and hard-blocks unsafe code execution', () => {
   vi.stubEnv('PLAYWRIGHT_MCP_CDP_ENDPOINT', 'http://invalid.example:1')
   Provider.apply(new Context(), Provider.Config({ mode: 'launch', executablePath: '/custom/chromium', toolCallTimeoutMs: 123 }))
   const options = vi.mocked(mountSessionMcp).mock.calls[0]![1]
   expect(existsSync(options.args[0]!)).toBe(true)
-  expect(options).toMatchObject({ name: 'playwright-mcp', exclusive: false, command: process.execPath, toolCallTimeoutMs: 123 })
+  expect(options).toMatchObject({
+    name: 'playwright-mcp',
+    exclusive: false,
+    command: process.execPath,
+    toolCallTimeoutMs: 123,
+    blockedTools: ['browser_run_code_unsafe'],
+  })
   expect(options.env?.PLAYWRIGHT_MCP_CDP_ENDPOINT).toBe('')
-  expect(options.args.slice(1)).toEqual(['--browser', 'chromium', '--isolated', '--headless', '--executable-path', '/custom/chromium'])
+  expect(options.args.slice(1)).toEqual([
+    '--browser', 'chromium',
+    '--codegen', 'none',
+    '--console-level', 'error',
+    '--viewport-size', '1280x720',
+    '--isolated',
+    '--headless',
+    '--executable-path', '/custom/chromium',
+  ])
   expect('default' in Provider).toBe(false)
 })
 
 it('supports headed launch and attaches without launching a browser or creating a profile', () => {
   Provider.apply(new Context(), Provider.Config({ mode: 'launch', headless: false }))
-  expect(vi.mocked(mountSessionMcp).mock.calls[0]![1].args.slice(1)).toEqual(['--browser', 'chromium', '--isolated'])
+  expect(vi.mocked(mountSessionMcp).mock.calls[0]![1].args.slice(1)).toEqual([
+    '--browser', 'chromium',
+    '--codegen', 'none',
+    '--console-level', 'error',
+    '--viewport-size', '1280x720',
+    '--isolated',
+  ])
   Provider.apply(new Context(), Provider.Config({ mode: 'attach', endpoint: 'http://127.0.0.1:9222' }))
   const options = vi.mocked(mountSessionMcp).mock.calls[1]![1]
   expect(options.exclusive).toBe(true)
-  expect(options.args.slice(1)).toEqual(['--browser', 'chromium', '--cdp-endpoint', 'http://127.0.0.1:9222'])
+  expect(options.blockedTools).toEqual(['browser_run_code_unsafe'])
+  expect(options.args.slice(1)).toEqual([
+    '--browser', 'chromium',
+    '--codegen', 'none',
+    '--console-level', 'error',
+    '--viewport-size', '1280x720',
+    '--cdp-endpoint', 'http://127.0.0.1:9222',
+  ])
 })
 
 it('rejects malformed endpoints before mounting any browser resources', () => {

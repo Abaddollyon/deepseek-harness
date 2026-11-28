@@ -485,4 +485,63 @@ describe('compact stream readers', () => {
     expect(reused.blocks()).toStrictEqual([])
     expect(() => assembleAssistantStream([{ type: 'future' }] as never)).toThrow(/unreachable variant in assembleAssistantStream/)
   })
+
+  it('detaches and freezes flat delta chunks on the fast path while enforcing strict JSON and type rules', () => {
+    const accumulator = new AssistantStreamAccumulator()
+    const textInput = { type: 'text-delta' as const, index: 0, text: 'hello' }
+    const reasoningInput = { type: 'reasoning-delta' as const, index: 0, text: 'think' }
+    const namedToolInput = {
+      type: 'tool-call-delta' as const,
+      index: 1,
+      id: brandString<ToolCallId>('call-fast'),
+      name: 'read',
+      argumentsDelta: '{"a":',
+    }
+    const unnamedToolInput = {
+      type: 'tool-call-delta' as const,
+      index: 1,
+      id: brandString<ToolCallId>('call-fast'),
+      argumentsDelta: '1}',
+    }
+
+    const pushed = [
+      accumulator.push({ time: 10, chunk: textInput }),
+      accumulator.push({ time: 11, chunk: reasoningInput }),
+      accumulator.push({ time: 12, chunk: namedToolInput }),
+      accumulator.push({ time: 13, chunk: unnamedToolInput }),
+    ]
+    textInput.text = 'mutated'
+    reasoningInput.text = 'mutated'
+    namedToolInput.argumentsDelta = 'mutated'
+    unnamedToolInput.argumentsDelta = 'mutated'
+
+    for (const timed of pushed) {
+      expect(Object.isFrozen(timed)).toBe(true)
+      expect(Object.isFrozen(timed.chunk)).toBe(true)
+    }
+    expect(pushed[0]!.chunk).toStrictEqual({ type: 'text-delta', index: 0, text: 'hello' })
+    expect(pushed[1]!.chunk).toStrictEqual({ type: 'reasoning-delta', index: 0, text: 'think' })
+    expect(pushed[2]!.chunk).toStrictEqual({
+      type: 'tool-call-delta', index: 1, id: 'call-fast', name: 'read', argumentsDelta: '{"a":',
+    })
+    expect(pushed[3]!.chunk).toStrictEqual({
+      type: 'tool-call-delta', index: 1, id: 'call-fast', argumentsDelta: '1}',
+    })
+    expect(Object.hasOwn(pushed[3]!.chunk, 'name')).toBe(false)
+
+    // Non-standard delta inputs fall back cleanly and preserve exact error semantics.
+    const withHidden = Object.defineProperty({ type: 'text-delta', index: 0, text: 'x' }, 'hidden', { value: 1 })
+    const withSymbol = { type: 'text-delta', index: 0, text: 'x', [Symbol('s')]: 1 }
+    const withUndefinedName = {
+      type: 'tool-call-delta', index: 0, id: brandString<ToolCallId>('c'), name: undefined, argumentsDelta: '',
+    }
+    const withBadExtra = { type: 'text-delta', index: 0, text: 'x', fn: () => undefined }
+    const withNegZero = { type: 'text-delta', index: -0, text: 'x' }
+    const exoticProto = Object.assign(Object.create({ toJSON: () => 'bad' }) as object, {
+      type: 'text-delta', index: 0, text: 'x',
+    })
+    for (const invalid of [withHidden, withSymbol, withUndefinedName, withBadExtra, withNegZero, exoticProto]) {
+      expect(() => accumulator.push({ time: 20, chunk: invalid as never })).toThrow(/JSON-serializable/)
+    }
+  })
 })

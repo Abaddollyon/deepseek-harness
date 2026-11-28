@@ -13,8 +13,8 @@ import type { WorkspaceChangedFile, WorkspaceChangesSummary, WorkspaceFileDiff }
 
 /** Facts shared by every recorder of one plugin instance. */
 export interface RecorderEnvironment {
-  /** Resolves to the runner, or null when git is unavailable and no snapshot is taken. */
-  git: Promise<GitRunner | null>
+  /** Resolves the runner lazily, or null when git is unavailable and no snapshot is taken. */
+  git: Promise<GitRunner | null> | (() => Promise<GitRunner | null>)
   /** Directory that receives each Session's temporary directory. */
   tempRoot: string
   /** Maximum files carried by one summary. */
@@ -78,6 +78,12 @@ interface TurnState {
    * captures only; `'failed'` means the repository exists but its snapshot failed, so the turn records nothing.
    */
   baseline: Baseline | null | 'failed'
+  /** Whether the lazy baseline task has already been queued for this turn. */
+  baselineQueued: boolean
+  /** Whether a potentially-mutating tool or filesystem write intent ran during this turn. */
+  mayMutate: boolean
+  /** Whether `turn/end` has closed this turn. */
+  ended: boolean
   /** Content of each file-tool-mutated path before the turn's first mutation of it, by canonical absolute path. */
   readonly captures: Map<string, Capture>
   lastToolResultSeq: number
@@ -89,7 +95,8 @@ interface TurnState {
 
 function freshState(turn: number, cwd: string): TurnState {
   return {
-    turn, cwd, paths: undefined, baseline: null, captures: new Map(), lastToolResultSeq: -1, attemptedAfterSeq: -1, recordedAfterSeq: -1,
+    turn, cwd, paths: undefined, baseline: null, baselineQueued: false, mayMutate: false, ended: false,
+    captures: new Map(), lastToolResultSeq: -1, attemptedAfterSeq: -1, recordedAfterSeq: -1,
   }
 }
 
@@ -144,27 +151,23 @@ export class TurnRecorder {
   }
 
   /**
-   * Open a turn with fresh per-turn state and queue its baseline snapshot.
+   * Open a turn with fresh per-turn state; the baseline snapshot is deferred
+   * until the first potentially-mutating tool or filesystem write intent.
    * @param turn - the turn number from `turn/start`.
    */
   start(turn: number): void {
-    const cwd = this.cwd
-    const state = freshState(turn, cwd)
-    this.state = state
-    void this.enqueue(async (signal) => {
-      try {
-        this.host ??= { home: await canonicalPath(homedir()), temporaryRoots: await temporaryRoots() }
-        state.paths = { cwd: await realpath(cwd), ...this.host }
-        const repository = await this.locate(state.paths.cwd, signal)
-        if (repository === null) return
-        const tree = await snapshotTree(repository.git, repository.workspace, signal)
-        state.baseline = { ...repository, tree }
-      } catch (error: unknown) {
-        // A repository whose snapshot failed must not be summarized as if it had none.
-        state.baseline = 'failed'
-        throw error
-      }
-    })
+    this.state = freshState(turn, this.cwd)
+  }
+
+  /**
+   * Mark the open turn as potentially mutating and lazily queue its baseline
+   * snapshot once, before the first potentially-mutating tool executes.
+   */
+  prepareForMutation(): void {
+    const state = this.state
+    if (state.ended || state.turn === 0) return
+    state.mayMutate = true
+    this.ensureBaseline(state)
   }
 
   /**
@@ -175,6 +178,10 @@ export class TurnRecorder {
    */
   capture(path: string): void {
     const state = this.state
+    if (!state.ended && state.turn > 0) {
+      state.mayMutate = true
+      this.ensureBaseline(state)
+    }
     void this.enqueue(async () => {
       if (state.paths === undefined) return
       const absolute = await canonicalPath(path)
@@ -200,7 +207,7 @@ export class TurnRecorder {
    */
   stopping(turn: number): Promise<void> {
     const state = this.state
-    if (turn !== state.turn) return Promise.resolve()
+    if (turn !== state.turn || !state.mayMutate) return Promise.resolve()
     return this.enqueue(signal => this.record(state, signal))
   }
 
@@ -210,7 +217,9 @@ export class TurnRecorder {
    */
   end(turn: number): void {
     const state = this.state
-    if (turn !== state.turn || state.attemptedAfterSeq >= state.lastToolResultSeq) return
+    if (turn !== state.turn) return
+    state.ended = true
+    if (!state.mayMutate || state.attemptedAfterSeq >= state.lastToolResultSeq) return
     void this.enqueue(signal => this.record(state, signal))
   }
 
@@ -291,11 +300,31 @@ export class TurnRecorder {
     return this.scratch
   }
 
+  /** Lazily queue the turn's baseline snapshot once on first potential mutation. */
+  private ensureBaseline(state: TurnState): void {
+    if (state.baselineQueued) return
+    state.baselineQueued = true
+    void this.enqueue(async (signal) => {
+      try {
+        this.host ??= { home: await canonicalPath(homedir()), temporaryRoots: await temporaryRoots() }
+        state.paths = { cwd: await realpath(state.cwd), ...this.host }
+        const repository = await this.locate(state.paths.cwd, signal)
+        if (repository === null) return
+        const tree = await snapshotTree(repository.git, repository.workspace, signal)
+        state.baseline = { ...repository, tree }
+      } catch (error: unknown) {
+        // A repository whose snapshot failed must not be summarized as if it had none.
+        state.baseline = 'failed'
+        throw error
+      }
+    })
+  }
+
   /** The repository enclosing one Session directory, located once per directory; null keeps retrying each turn. */
   private async locate(cwd: string, signal: AbortSignal): Promise<Repository | null> {
     const located = this.repositories.get(cwd)
     if (located !== undefined) return located
-    const git = await this.env.git
+    const git = await (typeof this.env.git === 'function' ? this.env.git() : this.env.git)
     if (git === null) return null
     const workspace = await locateGitWorkspace(git, cwd, () => this.scratchDir(), signal)
     if (workspace === null) return null
@@ -322,7 +351,7 @@ export class TurnRecorder {
   private async record(state: TurnState, signal: AbortSignal): Promise<void> {
     const { paths } = state
     const { baseline } = state
-    if (paths === undefined || baseline === 'failed' || state.lastToolResultSeq < 0) return
+    if (!state.mayMutate || paths === undefined || baseline === 'failed' || state.lastToolResultSeq < 0) return
     state.attemptedAfterSeq = state.lastToolResultSeq
     // Without a snapshot the working directory itself bounds the workspace.
     const root = baseline?.workspace.root ?? paths.cwd

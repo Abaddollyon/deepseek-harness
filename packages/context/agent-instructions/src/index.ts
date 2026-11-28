@@ -72,14 +72,34 @@ function sameContextPayload(left: UserMessage, right: UserMessage): boolean {
     && isDeepStrictEqual(left.source, right.source)
 }
 
-const FILE_TOUCH_TOOL_NAMES = new Set(['read', 'write', 'edit'])
+const FILE_TOUCH_TOOL_NAMES = new Set(['read', 'write', 'edit', 'apply_patch'])
+const APPLY_PATCH_PATH_HEADER = /^\*\*\* (?:(?:Add|Update|Delete) File|Move to): (.+)$/u
 
-function filePathFromExecution(exec: ToolExecution): string | undefined {
-  if (!FILE_TOUCH_TOOL_NAMES.has(exec.name)) return undefined
-  if (typeof exec.arguments !== 'object' || exec.arguments === null) return undefined
-  if (!('file_path' in exec.arguments) || typeof exec.arguments.file_path !== 'string') return undefined
+function applyPatchPaths(input: string): string[] {
+  const paths: string[] = []
+  const seen = new Set<string>()
+  for (const rawLine of input.split('\n')) {
+    const line = rawLine.replace(/\r$/u, '').trimEnd()
+    const match = APPLY_PATCH_PATH_HEADER.exec(line)
+    if (match === null) continue
+    const path = match[1]?.trim() ?? ''
+    if (path.length === 0 || seen.has(path)) continue
+    seen.add(path)
+    paths.push(path)
+  }
+  return paths
+}
+
+function filePathsFromExecution(exec: ToolExecution): string[] {
+  if (!FILE_TOUCH_TOOL_NAMES.has(exec.name)) return []
+  if (typeof exec.arguments !== 'object' || exec.arguments === null) return []
+  if (exec.name === 'apply_patch') {
+    if (!('input' in exec.arguments) || typeof exec.arguments.input !== 'string') return []
+    return applyPatchPaths(exec.arguments.input)
+  }
+  if (!('file_path' in exec.arguments) || typeof exec.arguments.file_path !== 'string') return []
   const filePath = exec.arguments.file_path.trim()
-  return filePath.length > 0 ? filePath : undefined
+  return filePath.length > 0 ? [filePath] : []
 }
 
 export function apply(ctx: Context, config: Config): void {
@@ -359,8 +379,9 @@ export function apply(ctx: Context, config: Config): void {
     const touches = executionTouches.get(exec.token) ?? []
     executionTouches.delete(exec.token)
     if (!result.isError && exec.agent !== undefined && !exec.signal.aborted) {
-      const ownPath = filePathFromExecution(exec)
-      if (ownPath !== undefined) touches.push({ agent: exec.agent, path: ownPath })
+      for (const path of filePathsFromExecution(exec)) {
+        touches.push({ agent: exec.agent, path })
+      }
     }
     if (exec.parent !== undefined) {
       if (touches.length > 0) {

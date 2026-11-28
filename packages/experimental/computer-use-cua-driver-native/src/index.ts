@@ -12,7 +12,7 @@ import { z } from 'zod'
 import type { CuaDriver as NativeDriver } from '@trycua/cua-driver'
 import type {} from '@deepseek-ai/dsh-computer-use'
 import type {} from '@deepseek-ai/dsh-system-prompt'
-import type {} from '@deepseek-ai/dsh-tools'
+import type { ToolGuidance } from '@deepseek-ai/dsh-tools'
 import { CuaDriverError } from './error.ts'
 
 export { CuaDriverError, type CuaDriverErrorCode } from './error.ts'
@@ -112,6 +112,12 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     const catalog = ToolCatalog.parse(JSON.parse(await activeDriver.listToolsJson({ signal: lifetime.signal })))
     lifetime.signal.throwIfAborted()
     const names = new Set<string>()
+    const guidance: ToolGuidance = {
+      section: 'computer-use:cua-driver-native',
+      order: 'TOOL_COMPUTER_USE',
+      text: platform === 'darwin' ? `${GUIDANCE}\n\n${MACOS_GUIDANCE}` : GUIDANCE,
+      retirement: 'The instructions for computer-use:cua-driver-native no longer apply.',
+    }
     for (const tool of catalog.tools) {
       const publicName = `cua_driver_native__${tool.name}`
       if (!TOOL_NAME.test(publicName)) {
@@ -140,7 +146,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
           }
         },
       })
-      inner.tools.register(definition)
+      inner.tools.register({ ...definition, guidance })
     }
     inner.on('tools/execute', async (exec, next) => {
       if (!names.has(exec.name)) return next()
@@ -154,12 +160,6 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
         pending.delete(operation)
         exec.signal = upstream
       }
-    })
-    inner.systemPrompt.section({
-      name: 'computer-use:cua-driver-native',
-      order: inner.systemPrompt.getSectionOrder('TOOL_COMPUTER_USE'),
-      text: platform === 'darwin' ? `${GUIDANCE}\n\n${MACOS_GUIDANCE}` : GUIDANCE,
-      retirement: 'The instructions for computer-use:cua-driver-native no longer apply.',
     })
   }
 }

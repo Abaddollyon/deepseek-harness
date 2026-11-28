@@ -350,7 +350,8 @@ describe('dsh-tool-subagent model selection', () => {
       effort: 'Reasoning effort id; requires `provider` and `model`. Omit to use that model\'s default effort.',
     })
     expect(owner.tools.get('list_subagent_models', modelSelectionSetupAgent(owner))?.description).toBe(
-      'Inspect the routes available for explicit subagent model selection. No arguments: authorized providers. '
+      'Inspect the routes available for explicit subagent model selection. No arguments: compact `provider/model [efforts]` table '
+      + 'when 25 or fewer routes are authorized (otherwise authorized providers). `all: true`: full route table. '
       + '`provider`: that provider\'s authorized models. `provider` + `model`: that model and its reasoning efforts.',
     )
 

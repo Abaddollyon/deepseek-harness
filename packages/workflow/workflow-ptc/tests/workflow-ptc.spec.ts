@@ -279,7 +279,9 @@ describe('dsh-workflow-ptc', { timeout: 120_000 }, () => {
 
     it.each([
       ["{ reasoningEffort: 'high' }", 'requires an effective child provider and model'],
+      ["{ reasoning_effort: 'high' }", 'requires an effective child provider and model'],
       ["{ provider: 'openai', model: 'small', reasoningEffort: 'high' }", '`llm` service is unavailable'],
+      ["{ provider: 'openai', model: 'small', reasoning_effort: 'high' }", '`llm` service is unavailable'],
     ])('agent(%s) fails before start when the effort cannot be validated', async (options, message) => {
       const { ctx, parent, provider } = await setup()
       const result = await run(ctx, parent, scripted(`return await agent('route me', ${options})`))

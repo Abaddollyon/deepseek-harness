@@ -34,6 +34,8 @@ export interface ExecutionObserver {
  * `reasoningEffort` uses the `AgentOptions` spelling beside `provider` and `model`.
  */
 const SUPPORTED_AGENT_OPTIONS = new Set(['label', 'phase', 'schema', 'provider', 'model', 'reasoningEffort', 'subagentProvider'])
+/** Tolerated snake_case option aliases mapped to their canonical camelCase key. */
+const AGENT_OPTION_ALIASES: ReadonlyMap<string, string> = new Map([['reasoning_effort', 'reasoningEffort']])
 /** Deferred Claude Code options we name explicitly in the rejection message. */
 const DEFERRED_AGENT_OPTIONS = new Set(['effort', 'isolation', 'agentType'])
 /** The supported-option list quoted by every option rejection. */
@@ -258,17 +260,27 @@ export class WorkflowExecution {
     }
     const record = opts as Record<string, unknown>
     for (const key of Object.keys(record)) {
-      if (SUPPORTED_AGENT_OPTIONS.has(key)) continue
+      if (SUPPORTED_AGENT_OPTIONS.has(key) || AGENT_OPTION_ALIASES.has(key)) continue
       if (DEFERRED_AGENT_OPTIONS.has(key)) {
-        throw new WorkflowError(`agent() option "${key}" is deferred and not supported by this engine (supported: ${SUPPORTED_AGENT_OPTIONS_TEXT})`, 'UNSUPPORTED_OPTION')
+        throw new WorkflowError(
+          `agent() option "${key}" is deferred and not supported by this engine (valid options: ${SUPPORTED_AGENT_OPTIONS_TEXT})`,
+          'UNSUPPORTED_OPTION',
+        )
       }
-      throw new WorkflowError(`agent() option "${key}" is not recognized (supported: ${SUPPORTED_AGENT_OPTIONS_TEXT})`, 'UNSUPPORTED_OPTION')
+      throw new WorkflowError(
+        `agent() option "${key}" is not recognized (valid options: ${SUPPORTED_AGENT_OPTIONS_TEXT})`,
+        'UNSUPPORTED_OPTION',
+      )
     }
-    for (const key of ['label', 'phase', 'provider', 'model', 'reasoningEffort', 'subagentProvider'] as const) {
+    for (const key of ['label', 'phase', 'provider', 'model', 'reasoningEffort', 'reasoning_effort', 'subagentProvider'] as const) {
       if (record[key] !== undefined && typeof record[key] !== 'string') {
         throw new WorkflowError(`agent() option "${key}" must be a string`, 'INVALID_ARGUMENT')
       }
     }
+    if (record.reasoningEffort !== undefined && record.reasoning_effort !== undefined) {
+      throw new WorkflowError('agent() cannot specify both "reasoningEffort" and "reasoning_effort"', 'INVALID_ARGUMENT')
+    }
+    const reasoningEffort = (record.reasoningEffort ?? record.reasoning_effort) as string | undefined
     let schema: ObjectJsonSchema | undefined
     if (record.schema !== undefined) {
       try {
@@ -285,7 +297,7 @@ export class WorkflowExecution {
       ...record.phase !== undefined ? { phase: record.phase as string } : {},
       ...record.provider !== undefined ? { provider: record.provider as string } : {},
       ...record.model !== undefined ? { model: record.model as string } : {},
-      ...record.reasoningEffort !== undefined ? { reasoningEffort: record.reasoningEffort as string } : {},
+      ...reasoningEffort !== undefined ? { reasoningEffort } : {},
       ...record.subagentProvider !== undefined ? { subagentProvider: record.subagentProvider as string } : {},
       ...schema !== undefined ? { schema } : {},
     }

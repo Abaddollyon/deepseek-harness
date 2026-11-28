@@ -10,12 +10,20 @@ import { BrowserSessionError } from './error.ts'
 
 export { BROWSER_SESSION_ERROR_CODES, BrowserSessionError, type BrowserSessionErrorCode } from './error.ts'
 
+/** Default idle timeout before an inactive browser resource is reaped (10 minutes). */
+export const DEFAULT_IDLE_TIMEOUT_MS = 10 * 60_000
+
 /** One provider-owned browser or connection and its quiescent cleanup. */
 export interface OwnedSessionResource<T> {
   /** Provider-private handle exposed to operations. */
   value: T
   /** Stop admission, interrupt pending operations, and await resource shutdown. */
   close: () => Promise<void>
+  /**
+   * Release the active browser process after idle timeout while keeping Session
+   * registrations intact so a subsequent call transparently restarts it.
+   */
+  reap?: () => Promise<void>
 }
 
 /** Resource creation and attachment ownership selected by one provider. */
@@ -24,6 +32,11 @@ export interface SessionResourceOptions<T> {
   label: string
   /** Reserve one existing browser for at most one live Session. */
   exclusive: boolean
+  /**
+   * Idle timeout in milliseconds before an inactive browser is reaped;
+   * defaults to {@link DEFAULT_IDLE_TIMEOUT_MS} (10 minutes), `0` disables.
+   */
+  idleTimeoutMs?: number
   /**
    * Acquire one resource; reject only after rolling back partial acquisition.
    * @param agent - exact live owner of this acquisition.
@@ -37,7 +50,10 @@ interface Entry<T> {
   controller: AbortController
   ready: Promise<OwnedSessionResource<T>>
   tail: Promise<void>
-  closing?: Promise<void>
+  activeOps: number
+  idleTimer?: ReturnType<typeof setTimeout> | undefined
+  reaping?: Promise<void> | undefined
+  closing?: Promise<void> | undefined
 }
 
 /** The cancellation thrown for a non-`Error` abort reason; the tool registry records it as `ABORTED`. */
@@ -71,13 +87,20 @@ export class SessionResources<T> {
   private readonly entries = new Map<Agent, Entry<T>>()
   private readonly ownerCleanups = new Map<Agent, () => Promise<void>>()
   private readonly disposedOwners = new WeakSet<Agent>()
+  private readonly idleTimeoutMs: number
   private disposing: Promise<void> | undefined
 
   /**
    * @param ctx - provider context with the live Agent registry.
    * @param options - provider-owned acquisition and attachment policy.
    */
-  constructor(private readonly ctx: Context, private readonly options: SessionResourceOptions<T>) {}
+  constructor(private readonly ctx: Context, private readonly options: SessionResourceOptions<T>) {
+    const idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS
+    if (!Number.isFinite(idleTimeoutMs) || idleTimeoutMs < 0) {
+      throw new RangeError(`${options.label}: idleTimeoutMs must be a non-negative finite number`)
+    }
+    this.idleTimeoutMs = idleTimeoutMs
+  }
 
   /**
    * Check admission without reserving or acquiring a browser.
@@ -98,10 +121,18 @@ export class SessionResources<T> {
    */
   async get(agent: Agent, signal?: AbortSignal): Promise<T> {
     signal?.throwIfAborted()
+    const existing = this.entries.get(agent)
+    if (existing?.reaping !== undefined) {
+      const wait = existing.reaping.catch(() => undefined)
+      await (signal === undefined ? wait : awaitOperation(wait, signal))
+      signal?.throwIfAborted()
+    }
     const entry = this.entry(agent)
+    this.clearIdleTimer(entry)
     const resource = await (signal === undefined ? entry.ready : awaitOperation(entry.ready, signal))
     signal?.throwIfAborted()
     entry.controller.signal.throwIfAborted()
+    this.armIdleTimer(agent, entry)
     return resource.value
   }
 
@@ -116,7 +147,14 @@ export class SessionResources<T> {
    */
   run<R>(agent: Agent, signal: AbortSignal, operation: (resource: T, signal: AbortSignal) => Promise<R>): Promise<R> {
     signal.throwIfAborted()
+    const existing = this.entries.get(agent)
+    if (existing?.reaping !== undefined) {
+      const wait = existing.reaping.catch(() => undefined)
+      return awaitOperation(wait, signal).then(() => this.run(agent, signal, operation))
+    }
     const entry = this.entry(agent)
+    entry.activeOps += 1
+    this.clearIdleTimer(entry)
     const combined = AbortSignal.any([signal, entry.controller.signal])
     const releaseDisposed = () => {
       const reason = signal.reason as { kind?: unknown } | undefined
@@ -135,7 +173,11 @@ export class SessionResources<T> {
       const result = await operation(resource.value, combined)
       combined.throwIfAborted()
       return result
-    }).finally(() => { signal.removeEventListener('abort', releaseDisposed) })
+    }).finally(() => {
+      signal.removeEventListener('abort', releaseDisposed)
+      entry.activeOps -= 1
+      this.armIdleTimer(agent, entry)
+    })
     // The queue tracks settlement independently of a caller observing its error.
     entry.tail = task.then(() => {}, () => {})
     return task
@@ -156,6 +198,55 @@ export class SessionResources<T> {
         })
       }
       await Promise.all([...this.ownerCleanups.values()].map(close => close()))
+    })
+  }
+
+  private clearIdleTimer(entry: Entry<T>): void {
+    if (entry.idleTimer === undefined) return
+    clearTimeout(entry.idleTimer)
+    entry.idleTimer = undefined
+  }
+
+  private armIdleTimer(agent: Agent, entry: Entry<T>): void {
+    this.clearIdleTimer(entry)
+    if (this.idleTimeoutMs === 0 || this.disposing !== undefined || entry.closing !== undefined || entry.reaping !== undefined) return
+    if (entry.activeOps > 0 || this.entries.get(agent) !== entry) return
+    const timer = setTimeout(() => {
+      entry.idleTimer = undefined
+      this.onIdleTimeout(agent, entry)
+    }, this.idleTimeoutMs)
+    timer.unref()
+    entry.idleTimer = timer
+  }
+
+  private canReap(agent: Agent, entry: Entry<T>): boolean {
+    return this.disposing === undefined && entry.closing === undefined && entry.reaping === undefined
+      && entry.activeOps === 0 && this.entries.get(agent) === entry
+  }
+
+  private onIdleTimeout(agent: Agent, entry: Entry<T>): void {
+    if (!this.canReap(agent, entry)) return
+    const task = entry.tail.then(async () => {
+      if (!this.canReap(agent, entry)) return
+      const resource = await entry.ready.catch(() => undefined)
+      if (resource === undefined || !this.canReap(agent, entry)) return
+      if (resource.reap !== undefined) {
+        await resource.reap()
+        return
+      }
+      await this.reapEntry(agent, entry, resource)
+    }).catch((error: unknown) => {
+      this.ctx.logger.warn(`${this.options.label}: idle browser cleanup failed: ${String(error)}`)
+    })
+    entry.tail = task.then(() => {}, () => {})
+  }
+
+  private reapEntry(agent: Agent, entry: Entry<T>, resource: OwnedSessionResource<T>): Promise<void> {
+    this.clearIdleTimer(entry)
+    return entry.reaping ??= Promise.resolve().then(async () => {
+      entry.controller.abort(new BrowserSessionError(`${this.options.label}: Session browser closed after idle timeout`, 'BROWSER_CLOSED'))
+      await resource.close()
+      if (this.entries.get(agent) === entry) this.entries.delete(agent)
     })
   }
 
@@ -185,10 +276,12 @@ export class SessionResources<T> {
         return this.options.open(agent, controller.signal)
       }).catch((error: unknown) => {
         // open() owns rollback; a failed acquisition has no remaining resource.
+        this.clearIdleTimer(entry)
         this.entries.delete(agent)
         throw error
       }),
       tail: Promise.resolve(),
+      activeOps: 0,
     }
     // Acquisition can outlive every canceled caller; later consumers still receive its failure.
     void entry.ready.catch(() => {})
@@ -197,7 +290,12 @@ export class SessionResources<T> {
   }
 
   private closeEntry(agent: Agent, entry: Entry<T>): Promise<void> {
+    this.clearIdleTimer(entry)
     return entry.closing ??= Promise.resolve().then(async () => {
+      if (entry.reaping !== undefined) {
+        await entry.reaping
+        return
+      }
       entry.controller.abort(new BrowserSessionError(`${this.options.label}: Session browser is closing`, 'BROWSER_CLOSED'))
       const resource = await entry.ready.catch(() => undefined)
       try {

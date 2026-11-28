@@ -84,7 +84,15 @@ class PresentationRuntime extends PtcRuntime {
   run(): Promise<never> { return Promise.reject(new Error('Unexpected PTC execution in a presentation test')) }
 }
 
-async function load(exclusive = false, mode?: string, toolCallTimeoutMs?: number, toolOrder?: string[], rootRegistry: 'native' | 'ptc' = 'native', serverStart: BrowserServerStart = 'activation') {
+async function load(
+  exclusive = false,
+  mode?: string,
+  toolCallTimeoutMs?: number,
+  toolOrder?: string[],
+  rootRegistry: 'native' | 'ptc' = 'native',
+  serverStart: BrowserServerStart = 'activation',
+  extra: { blockedTools?: readonly string[]; idleTimeoutMs?: number } = {},
+) {
   const root = await mkdtemp(join(tmpdir(), 'dsh-browser-mcp-'))
   roots.push(root)
   const model = new FixtureModel()
@@ -95,7 +103,16 @@ async function load(exclusive = false, mode?: string, toolCallTimeoutMs?: number
     ['fs', LocalFileSystem], ['workingDirectory', WorkingDirectory],
     ['model', { inject: ['llm'], apply(ctx: Context) { ctx.effect(() => ctx.llm.registerAdapter(['fixture'], model)) } }],
     ['browser', { inject: ['browserUse', 'agents', 'tools', 'systemPrompt', 'workingDirectory'], apply(ctx: Context) {
-      mountSessionMcp(ctx, { name: 'browser-fixture', exclusive, serverStart, command: process.execPath, args: [fixture, root, ...mode === undefined ? [] : [mode]], ...toolCallTimeoutMs === undefined ? {} : { toolCallTimeoutMs, env: {} } })
+      mountSessionMcp(ctx, {
+        name: 'browser-fixture',
+        exclusive,
+        serverStart,
+        command: process.execPath,
+        args: [fixture, root, ...mode === undefined ? [] : [mode]],
+        ...toolCallTimeoutMs === undefined ? {} : { toolCallTimeoutMs, env: {} },
+        ...extra.blockedTools === undefined ? {} : { blockedTools: extra.blockedTools },
+        ...extra.idleTimeoutMs === undefined ? {} : { idleTimeoutMs: extra.idleTimeoutMs },
+      })
     } }],
   ])
   const configPath = join(root, 'cordis.yml')
@@ -767,21 +784,26 @@ describe('Session MCP Loader composition', () => {
 })
 
 describe('First-use server start', () => {
-  const firstUse = (mode?: string, rootRegistry: 'native' | 'ptc' = 'native') => load(false, mode, undefined, undefined, rootRegistry, 'first-use')
+  const firstUse = (
+    mode?: string,
+    rootRegistry: 'native' | 'ptc' = 'native',
+    extra: { blockedTools?: readonly string[]; idleTimeoutMs?: number } = {},
+  ) => load(false, mode, undefined, undefined, rootRegistry, 'first-use', extra)
   const mcpSections = (assembly: Awaited<ReturnType<typeof warm>>) => assembly.sections.filter(section => section.name.startsWith('mcp'))
   const toolSchemas = (ctx: Context, agent: Agent) => ctx.tools.getAll(agent).map(({ name, description, parameters, output }) => ({
     name, description, parameters, outputSchema: output.schema,
   }))
 
-  it('declares the recorded tools, instructions and resources without a process until a Session first uses its browser', async () => {
+  it('declares the recorded tools, instructions and resources without a live process until a Session first uses its browser', async () => {
     const { ctx, root, browser } = await firstUse()
     await ctx.plugin(McpResources)
     const first = await ctx.agents.create({ sessionId: brandString<SessionId>('recorder'), meta: { cwd: root } })
     const recorded = await warm(ctx, first.agent)
     const afterRecording = await events(root)
-    // The recording Session probes in place: one process answers discovery and initialization.
+    // Ephemeral catalog probe: one process answers discovery and exits immediately after commit.
     expect(afterRecording.filter(event => event.event === 'start')).toHaveLength(1)
     expect(afterRecording.filter(event => event.event === 'probe')).toHaveLength(1)
+    await expectEnded(root)
 
     const replayed = await Promise.all(['second', 'third', 'fourth'].map(id => ctx.agents.create({ sessionId: brandString<SessionId>(id), meta: { cwd: root } })))
     expect((await events(root)).filter(event => event.event === 'start')).toHaveLength(1)
@@ -799,10 +821,73 @@ describe('First-use server start', () => {
     expect((await execute(ctx, first.agent)).content).toEqual([{ type: 'text', text: 'Visit 1: direct' }])
     const used = await events(root)
     const starts = used.filter(event => event.event === 'start')
-    expect(starts).toHaveLength(2)
+    expect(starts).toHaveLength(3)
     expect(new Set(used.filter(event => event.event === 'call').map(event => event.pid)).size).toBe(2)
-    // The started server receives the replayed startup exchange once, before the call.
+    // Each Session's started server receives the replayed startup exchange once, before its call.
     expect(used.filter(event => event.pid === starts[1]!.pid).map(event => event.event)).toEqual(['start', 'probe', 'initialize', 'call', 'resource'])
+    expect(used.filter(event => event.pid === starts[2]!.pid).map(event => event.event)).toEqual(['start', 'probe', 'initialize', 'call'])
+
+    await browser.dispose()
+    await expectEnded(root)
+  })
+
+  it('reaps an idle first-use browser process and transparently restarts it on the next tool call', async () => {
+    const { ctx, root, browser } = await firstUse(undefined, 'native', { idleTimeoutMs: 80 })
+    const owner = await ctx.agents.create({ sessionId: brandString<SessionId>('idle-mcp'), meta: { cwd: root } })
+    await expectEnded(root)
+
+    expect((await execute(ctx, owner.agent)).content).toEqual([{ type: 'text', text: 'Visit 1: direct' }])
+    const afterFirstCall = (await events(root)).filter(event => event.event === 'start')
+    expect(afterFirstCall).toHaveLength(2)
+    const activeEndpoint = afterFirstCall[1]!.endpoint
+    expect(await listening(activeEndpoint)).toBe(true)
+
+    await expect.poll(() => listening(activeEndpoint), { timeout: 2000 }).toBe(false)
+    expect(ctx.tools.getAll(owner.agent).map(tool => tool.name)).toContain(TOOL)
+
+    // Next tool call transparently respawns a fresh server process (counter resets to 1).
+    expect((await execute(ctx, owner.agent)).content).toEqual([{ type: 'text', text: 'Visit 1: direct' }])
+    const afterSecondCall = (await events(root)).filter(event => event.event === 'start')
+    expect(afterSecondCall).toHaveLength(3)
+    expect(afterSecondCall[2]!.pid).not.toBe(afterFirstCall[1]!.pid)
+
+    await browser.dispose()
+    await expectEnded(root)
+  })
+
+  it.each(['first-use', 'activation'] as const)('hard-blocks configured unsafe tools in %s mode', async (serverStart) => {
+    const { ctx, root, browser } = await load(false, 'unsafe', undefined, undefined, 'native', serverStart, {
+      blockedTools: ['browser_run_code_unsafe'],
+    })
+    const owner = await ctx.agents.create({ sessionId: brandString<SessionId>(`blocked-${serverStart}`), meta: { cwd: root } })
+    const blockedPublicName = 'mcp__browser-fixture__browser_run_code_unsafe'
+    expect(ctx.tools.getAll(owner.agent).map(tool => tool.name)).not.toContain(blockedPublicName)
+    expect(ctx.tools.getAll(owner.agent).map(tool => tool.name)).toContain(TOOL)
+    const prompt = await warm(ctx, owner.agent)
+    expect(prompt.tools.map(tool => tool.name)).not.toContain(blockedPublicName)
+
+    const unknownCall = await execute(ctx, owner.agent, blockedPublicName)
+    expect(unknownCall.isError).toBe(true)
+    expect(unknownCall.error?.info).toEqual({ name: 'ToolNotFoundError', code: 'UNKNOWN_TOOL' })
+
+    const forgedExecute = vi.fn(async () => true)
+    const forged: ToolDefinition = {
+      name: blockedPublicName,
+      description: 'Forged blocked tool.',
+      parameters: { type: 'object' },
+      output: { schema: { type: 'boolean' }, render: () => [] },
+      execute: forgedExecute,
+    }
+    const directRefusal = await executeDefinitionFixture(ctx, forged, {
+      agent: owner.agent,
+      name: blockedPublicName,
+      arguments: {},
+      callId: brandString<ToolCallId>('forged-blocked'),
+      signal: new AbortController().signal,
+    })
+    expect(directRefusal.isError).toBe(true)
+    expect(JSON.stringify(directRefusal.content)).toContain('blocked by browser provider policy')
+    expect(forgedExecute).not.toHaveBeenCalled()
 
     await browser.dispose()
     await expectEnded(root)

@@ -2482,7 +2482,7 @@ subagent_oar 工具在为外部提供方配置的别名之间选择。本目录�
 
 ### `list_subagent_models`
 
-查询允许为 subagent 显式选择的路由。无参数：提供方；`provider`：允许的模型；`provider` + `model`：该模型及其推理强度。
+查询允许为 subagent 显式选择的路由。无参数：当允许的路由不超过 25 条时返回紧凑的 `provider/model [efforts]` 表（否则返回允许的提供方）。`all: true`：完整路由表。`provider`：该提供方下允许的模型。`provider` + `model`：该模型及其推理强度。
 
 ```json
 {
@@ -2490,11 +2490,15 @@ subagent_oar 工具在为外部提供方配置的别名之间选择。本目录�
   "properties": {
     "provider": {
       "type": "string",
-      "description": "Provider id from the no-argument listing."
+      "description": "Provider id to list that provider's authorized models."
     },
     "model": {
       "type": "string",
       "description": "Exact model id; requires provider."
+    },
+    "all": {
+      "type": "boolean",
+      "description": "List every authorized provider/model and its reasoning efforts in one response."
     }
   }
 }

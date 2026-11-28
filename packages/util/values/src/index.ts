@@ -14,15 +14,23 @@ export function assertNever(value: never, context?: string): never {
   throw new Error(`unreachable variant${context ? ` in ${context}` : ''}: ${rendered}`)
 }
 
+const verifiedObjectPrototypes = new WeakSet<object>()
+const verifiedArrayPrototypes = new WeakSet<object>()
+const verifiedFrozenJson = new WeakSet<object>()
+
 /** Whether a realm-owned intrinsic prototype has a native constructor matching this engine's representation. */
 function hasIntrinsicConstructor(prototype: object, name: 'Array' | 'Object'): boolean {
+  const cache = name === 'Array' ? verifiedArrayPrototypes : verifiedObjectPrototypes
+  if (cache.has(prototype)) return true
   const descriptor = Object.getOwnPropertyDescriptor(prototype, 'constructor')
   const constructor: unknown = descriptor?.value
   if (typeof constructor !== 'function') return false
   try {
-    return constructor.name === name
+    const valid = constructor.name === name
       && constructor.prototype === prototype
       && Function.prototype.toString.call(constructor) === Function.prototype.toString.call(name === 'Array' ? Array : Object)
+    if (valid) cache.add(prototype)
+    return valid
   } catch {
     return false
   }
@@ -68,9 +76,10 @@ export function hasPlainPrototype(value: unknown): value is unknown[] | Record<s
 
 /** Return every JSON-visible object key, or reject own data JSON would discard. */
 function enumerableStringKeys(value: object): string[] | undefined {
-  const keys = Reflect.ownKeys(value)
-  if (keys.some(key => typeof key !== 'string' || !Object.prototype.propertyIsEnumerable.call(value, key))) return undefined
-  return keys as string[]
+  const keys = Object.keys(value)
+  if (Object.getOwnPropertySymbols(value).length !== 0) return undefined
+  if (Object.getOwnPropertyNames(value).length !== keys.length) return undefined
+  return keys
 }
 
 /** One active container, with child reads in its captured key or index order. */
@@ -78,8 +87,8 @@ type JsonWalkFrame =
   | { kind: 'array'; source: unknown[]; length: number; index: number; key: number; indices: number[] | undefined; target: JsonValue[] | undefined }
   | { kind: 'object'; source: Record<string, unknown>; keys: string[]; index: number; key: string; target: { [key: string]: JsonValue } | undefined }
 
-/** Validate lossless JSON iteratively, optionally materializing a detached snapshot. */
-function walkJsonValue(value: unknown, detach: boolean): JsonValue | true | undefined {
+/** Validate lossless JSON iteratively, optionally materializing a detached (and optionally frozen) snapshot. */
+function walkJsonValue(value: unknown, detach: boolean, freeze = false): JsonValue | true | undefined {
   const ancestors = new Set<object>()
   let root: JsonValue | undefined
   let parent: JsonWalkFrame | undefined
@@ -89,12 +98,16 @@ function walkJsonValue(value: unknown, detach: boolean): JsonValue | true | unde
     } else if (parent.kind === 'array') {
       if (parent.target !== undefined) parent.target[parent.key] = item
     } else if (parent.target !== undefined) {
-      Object.defineProperty(parent.target, parent.key, {
-        value: item,
-        enumerable: true,
-        configurable: true,
-        writable: true,
-      })
+      if (parent.key === '__proto__') {
+        Object.defineProperty(parent.target, '__proto__', {
+          value: item,
+          enumerable: true,
+          configurable: true,
+          writable: true,
+        })
+      } else {
+        parent.target[parent.key] = item
+      }
     }
   }
 
@@ -110,29 +123,33 @@ function walkJsonValue(value: unknown, detach: boolean): JsonValue | true | unde
       assign(current)
     } else {
       if (typeof current !== 'object') return undefined
-      if (ancestors.has(current)) return undefined
-      if (Array.isArray(current)) {
-        if (!hasPlainArrayPrototype(current)) return undefined
-        const length = current.length
-        if (Reflect.ownKeys(current).length !== length + 1) return undefined
-        const target = detach ? [] as JsonValue[] : undefined
-        if (target !== undefined) assign(target)
-        let indices: number[] | undefined
-        if (!Number.isInteger(length)) {
-          // Capture indices with one subtraction for fractional or coercible Proxy lengths.
-          indices = []
-          for (let index = length - 1; index >= 0; index--) indices.push(index)
-        }
-        frames.push({ kind: 'array', source: current, length: indices?.length ?? length, index: 0, key: 0, indices, target })
+      if ((!detach || freeze) && verifiedFrozenJson.has(current)) {
+        if (freeze) assign(current as JsonValue)
       } else {
-        if (!hasPlainObjectPrototype(current)) return undefined
-        const keys = enumerableStringKeys(current)
-        if (keys === undefined) return undefined
-        const target = detach ? {} as { [key: string]: JsonValue } : undefined
-        if (target !== undefined) assign(target)
-        frames.push({ kind: 'object', source: current as Record<string, unknown>, keys, index: 0, key: '', target })
+        if (ancestors.has(current)) return undefined
+        if (Array.isArray(current)) {
+          if (!hasPlainArrayPrototype(current)) return undefined
+          const length = current.length
+          if (Reflect.ownKeys(current).length !== length + 1) return undefined
+          const target = detach ? [] as JsonValue[] : undefined
+          if (target !== undefined) assign(target)
+          let indices: number[] | undefined
+          if (!Number.isInteger(length)) {
+            // Capture indices with one subtraction for fractional or coercible Proxy lengths.
+            indices = []
+            for (let index = length - 1; index >= 0; index--) indices.push(index)
+          }
+          frames.push({ kind: 'array', source: current, length: indices?.length ?? length, index: 0, key: 0, indices, target })
+        } else {
+          if (!hasPlainObjectPrototype(current)) return undefined
+          const keys = enumerableStringKeys(current)
+          if (keys === undefined) return undefined
+          const target = detach ? {} as { [key: string]: JsonValue } : undefined
+          if (target !== undefined) assign(target)
+          frames.push({ kind: 'object', source: current as Record<string, unknown>, keys, index: 0, key: '', target })
+        }
+        ancestors.add(current)
       }
-      ancestors.add(current)
     }
 
     for (;;) {
@@ -141,6 +158,10 @@ function walkJsonValue(value: unknown, detach: boolean): JsonValue | true | unde
       const length = frame.kind === 'array' ? frame.length : frame.keys.length
       if (frame.index >= length) {
         ancestors.delete(frame.source)
+        if (freeze && frame.target !== undefined) {
+          Object.freeze(frame.target)
+          verifiedFrozenJson.add(frame.target)
+        }
         frames.pop()
         continue
       }
@@ -172,6 +193,29 @@ function walkJsonValue(value: unknown, detach: boolean): JsonValue | true | unde
  */
 export function snapshotJsonValue<T>(value: T): T | undefined {
   return walkJsonValue(value, true) as T | undefined
+}
+
+/**
+ * Validate, detach, and deeply freeze lossless JSON in one pass, reusing subtrees
+ * already verified and frozen by this helper.
+ * @param value - candidate value to validate, detach, and freeze.
+ * @returns the deeply frozen snapshot, or `undefined` when the value is not losslessly JSON-serializable.
+ */
+export function snapshotFrozenJsonValue<T>(value: T): T | undefined {
+  return walkJsonValue(value, true, true) as T | undefined
+}
+
+/**
+ * Test whether a value is already known to be deeply frozen and losslessly JSON-serializable.
+ * Returns true in O(1) for valid lossless JSON scalars and for containers produced by
+ * {@link snapshotFrozenJsonValue}.
+ * @param value - candidate value to test.
+ * @returns whether the value is a verified immutable lossless JSON value.
+ */
+export function isVerifiedFrozenJsonValue(value: unknown): boolean {
+  if (value === null || typeof value === 'boolean' || typeof value === 'string') return true
+  if (typeof value === 'number') return Number.isFinite(value) && !Object.is(value, -0)
+  return typeof value === 'object' && verifiedFrozenJson.has(value)
 }
 
 /**
@@ -225,7 +269,7 @@ export function deepFreeze<T>(value: T): T {
     const node = task.node
     if (node === null || typeof node !== 'object') continue
     if (node instanceof AbortSignal) continue
-    if (seen.has(node)) continue
+    if (seen.has(node) || verifiedFrozenJson.has(node)) continue
     seen.add(node)
     Object.freeze(node)
     const keys = Object.keys(node)

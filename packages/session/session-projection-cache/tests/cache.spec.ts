@@ -284,6 +284,22 @@ describe('SessionProjectionCache write policy', () => {
     expect((await storedRows(root, id))?.['cache-test/marks']?.val).toEqual({ marks: ['live'] })
   })
 
+  it('skips redundant detach write when seq and registered units did not change since the last write', async () => {
+    const { ctx, cache } = await harness()
+    const id = brandString<SessionId>('detach-clean')
+    const created = whenWritten(ctx, id)
+    const { session, owner } = await ownedSession(ctx, id)
+    await created
+    mark(session, ['done'])
+    const ended = whenWritten(ctx, id)
+    endTurn(session)
+    await ended
+
+    const writeSpy = vi.spyOn(cache, 'write')
+    await owner.dispose()
+    expect(writeSpy).not.toHaveBeenCalled()
+  })
+
   it('writes the last state of a unit released before the detach write', async () => {
     const { ctx, root } = await harness()
     const unitOwner = await releasableSecondaryUnit(ctx)
