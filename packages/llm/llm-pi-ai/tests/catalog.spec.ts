@@ -1151,7 +1151,7 @@ describe('compat switches', () => {
   })
 
   it('refuses compat keys pi-ai’s catalog owns, pointing at the catalog route', () => {
-    for (const compat of [{ openRouterRouting: {} }, { supportsAdditionalTools: true }]) {
+    for (const compat of [{ openRouterRouting: {} }, { supportsExplicitPromptCacheMode: true }]) {
       expect(() => resolveProfiles({
         'acme-gateway': {
           api: 'openai-completions',
@@ -1160,6 +1160,18 @@ describe('compat switches', () => {
         },
       })).toThrow(/which is not configurable here/)
     }
+  })
+
+  it('allows openai-responses routes to disable supportsAdditionalTools and supportsToolSearch', () => {
+    const models = modelsOf({
+      'openai-codex': {
+        api: 'openai-responses',
+        baseURL: 'https://proxy.test/v1',
+        compat: { supportsAdditionalTools: false, supportsToolSearch: false },
+      },
+    }, 'openai-codex')
+    const model = models.get('gpt-6.1-sol')!
+    expect(model.compat).toMatchObject({ supportsAdditionalTools: false, supportsToolSearch: false })
   })
 })
 

@@ -283,8 +283,8 @@ const RESPONSES_COMPAT_GATE = {
   supportsLongCacheRetention: 'offer',
   sessionAffinityFormat: 'withhold',
   supportsOpenAIGrammarTools: 'withhold',
-  supportsAdditionalTools: 'withhold',
-  supportsToolSearch: 'withhold',
+  supportsAdditionalTools: 'offer',
+  supportsToolSearch: 'offer',
   supportsExplicitPromptCacheMode: 'withhold',
   supportsMidConvoSystemMessages: 'withhold',
   supportsMidConvoEffort: 'withhold',
@@ -458,6 +458,10 @@ export interface PiAiCompatProfile {
   allowEmptySignature?: boolean
   /** Whether the endpoint accepts Anthropic strict tool schemas; `anthropic-messages`. */
   supportsStrictTools?: boolean
+  /** Whether the endpoint accepts `additional_tools` items for mid-conversation tool additions; OpenAI Responses protocols. */
+  supportsAdditionalTools?: boolean
+  /** Whether the endpoint accepts `tool_search` items for mid-conversation tool loading; OpenAI Responses protocols. */
+  supportsToolSearch?: boolean
 }
 
 /** Compile-time constraint that `T` is `never`. */
