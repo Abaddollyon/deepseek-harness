@@ -1246,7 +1246,7 @@ describe('ModelSelect collapsible provider groups', () => {
     const seenOptionModels = new Set<string>()
     const renderSlot: ComponentProps<typeof ModelSelect>['renderSlot'] = (name, owner, options) => {
       if (name === 'conversation.input.model.label') {
-        const labelOwner = owner as OwnerOf<'conversation.input.model.label'>
+        const labelOwner = owner as unknown as OwnerOf<'conversation.input.model.label'>
         if (labelOwner.placement === 'option') seenOptionModels.add(`${labelOwner.provider.id}/${labelOwner.model.id}`)
       }
       return options?.fallback ?? null
