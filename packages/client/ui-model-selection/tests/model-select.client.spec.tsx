@@ -1225,3 +1225,358 @@ it('dismisses contributed options with focus on the trigger before opening anoth
   })
   expect(screen.queryByRole('menu')).toBeNull()
 })
+
+describe('ModelSelect collapsible provider groups', () => {
+  function providerGroup(id: string, name: string, count: number): ModelDirectoryState['groups'][number] {
+    return {
+      id,
+      name,
+      models: Array.from({ length: count }, (_, index) => ({
+        id: `${id}-model-${index + 1}`,
+        name: `${name} Model ${index + 1}`,
+      })),
+    }
+  }
+
+  it('keeps 12-model groups expanded as MenuGroups and collapses 13-model groups by default without mounting rows or invoking label slots', () => {
+    const groups = [
+      providerGroup('deepseek-official', 'DeepSeek', 12),
+      providerGroup('openrouter', 'OpenRouter', 13),
+    ]
+    const seenOptionModels = new Set<string>()
+    const renderSlot: ComponentProps<typeof ModelSelect>['renderSlot'] = (name, owner, options) => {
+      if (name === 'conversation.input.model.label') {
+        const labelOwner = owner as OwnerOf<'conversation.input.model.label'>
+        if (labelOwner.placement === 'option') seenOptionModels.add(`${labelOwner.provider.id}/${labelOwner.model.id}`)
+      }
+      return options?.fallback ?? null
+    }
+    render(<ModelSelect {...responsiveHooks()} renderSlot={renderSlot} locked={false} available
+      directory={createSnapshotStore(state({ groups, current: { provider: 'deepseek-official', model: 'deepseek-official-model-1' } }))}
+      load={vi.fn()} resolveText={resolveText} select={vi.fn()} t={t} />)
+
+    fireEvent.click(screen.getByRole('button', { name: /选择模型/ }))
+    fireEvent.click(screen.getByRole('menuitem', { name: /^模型/ }))
+
+    const deepseekGroup = screen.getByRole('group', { name: 'DeepSeek' })
+    expect(within(deepseekGroup).queryByRole('menuitem')).toBeNull()
+    expect(within(deepseekGroup).getAllByRole('menuitemradio')).toHaveLength(12)
+
+    const openrouterGroup = screen.getByRole('group', { name: 'OpenRouter' })
+    const toggle = within(openrouterGroup).getByRole('menuitem', { name: 'OpenRouter，13 个模型' })
+    expect(toggle.getAttribute('aria-expanded')).toBe('false')
+    expect(toggle.textContent).toContain('OpenRouter')
+    expect(toggle.textContent).toContain('13')
+    expect(within(openrouterGroup).queryAllByRole('menuitemradio')).toHaveLength(0)
+    expect(screen.getAllByRole('menuitemradio')).toHaveLength(12)
+    expect([...seenOptionModels].sort()).toEqual(
+      groups[0]!.models.map(model => `deepseek-official/${model.id}`).sort(),
+    )
+  })
+
+  it('toggles a large group on click while keeping the menu open and search focused, and resets overrides on reopen', () => {
+    const groups = [
+      ...state().groups,
+      providerGroup('openrouter', 'OpenRouter', 13),
+    ]
+    render(<ModelSelect {...responsiveHooks()} renderSlot={renderLabel} locked={false} available
+      directory={createSnapshotStore(state({ groups }))}
+      load={vi.fn()} resolveText={resolveText} select={vi.fn()} t={t} />)
+
+    const trigger = screen.getByRole('button', { name: /选择模型/ })
+    fireEvent.click(trigger)
+    fireEvent.click(screen.getByRole('menuitem', { name: /^模型/ }))
+
+    const search = screen.getByRole('searchbox')
+    expect(document.activeElement).toBe(search)
+
+    const openrouterGroup = screen.getByRole('group', { name: 'OpenRouter' })
+    const toggle = within(openrouterGroup).getByRole('menuitem', { name: 'OpenRouter，13 个模型' })
+    expect(toggle.getAttribute('aria-expanded')).toBe('false')
+    expect(fireEvent.mouseDown(toggle)).toBe(false)
+
+    fireEvent.click(toggle)
+    expect(toggle.getAttribute('aria-expanded')).toBe('true')
+    expect(within(openrouterGroup).getAllByRole('menuitemradio')).toHaveLength(13)
+    expect(document.activeElement).toBe(search)
+    expect(search.getAttribute('aria-activedescendant')).toBe(toggle.id)
+    expect(toggle.hasAttribute('data-highlighted')).toBe(true)
+
+    fireEvent.click(toggle)
+    expect(toggle.getAttribute('aria-expanded')).toBe('false')
+    expect(within(openrouterGroup).queryAllByRole('menuitemradio')).toHaveLength(0)
+    expect(document.activeElement).toBe(search)
+    expect(search.getAttribute('aria-activedescendant')).toBe(toggle.id)
+
+    // Expand again, then close and reopen the menu: manual override resets to collapsed.
+    fireEvent.click(toggle)
+    expect(within(openrouterGroup).getAllByRole('menuitemradio')).toHaveLength(13)
+    fireEvent.keyDown(search, { key: 'Escape' })
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' })
+    expect(screen.queryByRole('group', { name: '模型与推理等级' })).toBeNull()
+
+    fireEvent.click(trigger)
+    fireEvent.click(screen.getByRole('menuitem', { name: /^模型/ }))
+    const reopenedGroup = screen.getByRole('group', { name: 'OpenRouter' })
+    const reopenedToggle = within(reopenedGroup).getByRole('menuitem', { name: 'OpenRouter，13 个模型' })
+    expect(reopenedToggle.getAttribute('aria-expanded')).toBe('false')
+    expect(within(reopenedGroup).queryAllByRole('menuitemradio')).toHaveLength(0)
+  })
+
+  it('auto-expands the group containing state.current, allows collapsing it to the header, and ignores unlisted models', () => {
+    const groups = [
+      ...state().groups,
+      providerGroup('openrouter', 'OpenRouter', 13),
+    ]
+    const directory = createSnapshotStore(state({
+      groups,
+      current: { provider: 'openrouter', model: 'openrouter-model-5' },
+    }))
+    render(<ModelSelect {...responsiveHooks()} renderSlot={renderLabel} locked={false} available
+      directory={directory} load={vi.fn()} resolveText={resolveText} select={vi.fn()} t={t} />)
+
+    fireEvent.click(screen.getByRole('button', { name: /选择模型/ }))
+    fireEvent.click(screen.getByRole('menuitem', { name: /^模型/ }))
+
+    const search = screen.getByRole('searchbox')
+    const openrouterGroup = screen.getByRole('group', { name: 'OpenRouter' })
+    const toggle = within(openrouterGroup).getByRole('menuitem', { name: 'OpenRouter，13 个模型' })
+    expect(toggle.getAttribute('aria-expanded')).toBe('true')
+    const checked = within(openrouterGroup).getByRole('menuitemradio', { name: 'OpenRouter Model 5' })
+    expect(checked.getAttribute('aria-checked')).toBe('true')
+    expect(checked.hasAttribute('data-highlighted')).toBe(true)
+    expect(search.getAttribute('aria-activedescendant')).toBe(checked.id)
+
+    // Clicking the header collapses it and moves highlight onto the header.
+    fireEvent.click(toggle)
+    expect(toggle.getAttribute('aria-expanded')).toBe('false')
+    expect(within(openrouterGroup).queryAllByRole('menuitemradio')).toHaveLength(0)
+    expect(toggle.hasAttribute('data-highlighted')).toBe(true)
+    expect(search.getAttribute('aria-activedescendant')).toBe(toggle.id)
+
+    cleanup()
+
+    // Unlisted model for the large provider must NOT auto-expand it.
+    render(<ModelSelect {...responsiveHooks()} renderSlot={renderLabel} locked={false} available
+      directory={createSnapshotStore(state({
+        groups,
+        current: { provider: 'openrouter', model: 'removed-model' },
+      }))}
+      load={vi.fn()} resolveText={resolveText} select={vi.fn()} t={t} />)
+
+    fireEvent.click(screen.getByRole('button', { name: '请选择模型' }))
+    const unlistedGroup = screen.getByRole('group', { name: 'OpenRouter' })
+    const unlistedToggle = within(unlistedGroup).getByRole('menuitem', { name: 'OpenRouter，13 个模型' })
+    expect(unlistedToggle.getAttribute('aria-expanded')).toBe('false')
+    expect(within(unlistedGroup).queryAllByRole('menuitemradio')).toHaveLength(0)
+  })
+
+  it('auto-expands matching large groups during non-blank search, ignores whitespace-only queries, and restores collapse overrides on clear', async () => {
+    const groups = [
+      ...state().groups,
+      providerGroup('openrouter', 'OpenRouter', 13),
+      providerGroup('together', 'Together', 14),
+    ]
+    const select = vi.fn().mockResolvedValue({ ok: true, value: undefined })
+    render(<ModelSelect {...responsiveHooks()} renderSlot={renderLabel} locked={false} available
+      directory={createSnapshotStore(state({ groups }))}
+      load={vi.fn()} resolveText={resolveText} select={select} t={t} />)
+
+    fireEvent.click(screen.getByRole('button', { name: /选择模型/ }))
+    fireEvent.click(screen.getByRole('menuitem', { name: /^模型/ }))
+
+    const search = screen.getByRole('searchbox')
+    // Manually expand Together so we can verify both manual override (true) and default (false) restore after search.
+    const togetherToggle = within(screen.getByRole('group', { name: 'Together' })).getByRole('menuitem')
+    fireEvent.click(togetherToggle)
+    expect(togetherToggle.getAttribute('aria-expanded')).toBe('true')
+    expect(within(screen.getByRole('group', { name: 'OpenRouter' })).getByRole('menuitem').getAttribute('aria-expanded')).toBe('false')
+
+    // Whitespace-only query must NOT blow open collapsed groups.
+    fireEvent.change(search, { target: { value: '   ' } })
+    expect(within(screen.getByRole('group', { name: 'OpenRouter' })).getByRole('menuitem').getAttribute('aria-expanded')).toBe('false')
+    expect(within(screen.getByRole('group', { name: 'OpenRouter' })).queryAllByRole('menuitemradio')).toHaveLength(0)
+    expect(within(screen.getByRole('group', { name: 'Together' })).getByRole('menuitem').getAttribute('aria-expanded')).toBe('true')
+
+    // Non-blank search expands matching large groups as normal MenuGroups without toggle buttons.
+    fireEvent.change(search, { target: { value: 'OpenRouter Model 11' } })
+    const matchedGroup = screen.getByRole('group', { name: 'OpenRouter' })
+    expect(within(matchedGroup).queryByRole('menuitem')).toBeNull()
+    expect(within(matchedGroup).getAllByRole('menuitemradio').map(row => row.textContent)).toEqual(['OpenRouter Model 11'])
+
+    // Clearing restores collapsed/override state.
+    fireEvent.click(screen.getByRole('button', { name: '清除搜索' }))
+    expect(within(screen.getByRole('group', { name: 'OpenRouter' })).getByRole('menuitem').getAttribute('aria-expanded')).toBe('false')
+    expect(within(screen.getByRole('group', { name: 'OpenRouter' })).queryAllByRole('menuitemradio')).toHaveLength(0)
+    expect(within(screen.getByRole('group', { name: 'Together' })).getByRole('menuitem').getAttribute('aria-expanded')).toBe('true')
+    expect(within(screen.getByRole('group', { name: 'Together' })).getAllByRole('menuitemradio')).toHaveLength(14)
+
+    // Search again and press Enter to select the match directly.
+    fireEvent.change(search, { target: { value: 'OpenRouter Model 11' } })
+    fireEvent.keyDown(search, { key: 'Enter' })
+    expect(select).toHaveBeenCalledWith({ provider: 'openrouter', model: 'openrouter-model-11' })
+    await waitFor(() => { expect(screen.queryByRole('group', { name: '模型与推理等级' })).toBeNull() })
+  })
+
+  it.each(['Enter', 'Tab'])('walks headers and rows with arrows and toggles groups with %s without closing, including all-large catalogs with current: null', async (toggleKey) => {
+    const groups = [
+      ...state().groups,
+      providerGroup('openrouter', 'OpenRouter', 13),
+    ]
+    const select = vi.fn().mockResolvedValue({ ok: true, value: undefined })
+    render(<ModelSelect {...responsiveHooks()} renderSlot={renderLabel} locked={false} available
+      directory={createSnapshotStore(state({ groups }))}
+      load={vi.fn()} resolveText={resolveText} select={select} t={t} />)
+
+    fireEvent.click(screen.getByRole('button', { name: /选择模型/ }))
+    fireEvent.click(screen.getByRole('menuitem', { name: /^模型/ }))
+
+    const search = screen.getByRole('searchbox')
+    const toggle = within(screen.getByRole('group', { name: 'OpenRouter' })).getByRole('menuitem')
+    // Highlight starts on DeepSeek-V4-Flash (index 0); ArrowDown moves to OpenRouter header (index 1).
+    fireEvent.keyDown(search, { key: 'ArrowDown' })
+    expect(search.getAttribute('aria-activedescendant')).toBe(toggle.id)
+    expect(toggle.hasAttribute('data-highlighted')).toBe(true)
+    expect(fireEvent.keyDown(search, { key: 'ArrowLeft' })).toBe(true)
+    expect(fireEvent.keyDown(search, { key: 'ArrowRight' })).toBe(true)
+
+    // Enter/Tab toggles header without closing menu or selecting a model, keeping search focused and header highlighted.
+    expect(fireEvent.keyDown(search, { key: toggleKey })).toBe(false)
+    expect(toggle.getAttribute('aria-expanded')).toBe('true')
+    expect(select).not.toHaveBeenCalled()
+    expect(document.activeElement).toBe(search)
+    expect(search.getAttribute('aria-activedescendant')).toBe(toggle.id)
+
+    // Next ArrowDown lands on first model of OpenRouter, and Enter selects it.
+    fireEvent.keyDown(search, { key: 'ArrowDown' })
+    const firstOpenRouter = screen.getByRole('menuitemradio', { name: 'OpenRouter Model 1' })
+    expect(search.getAttribute('aria-activedescendant')).toBe(firstOpenRouter.id)
+    fireEvent.keyDown(search, { key: 'Enter' })
+    expect(select).toHaveBeenCalledWith({ provider: 'openrouter', model: 'openrouter-model-1' })
+    await waitFor(() => { expect(screen.queryByRole('group', { name: '模型与推理等级' })).toBeNull() })
+
+    cleanup()
+
+    // All-large-provider catalog with current: null.
+    const onlyLargeSelect = vi.fn().mockResolvedValue({ ok: true, value: undefined })
+    render(<ModelSelect {...responsiveHooks()} renderSlot={renderLabel} locked={false} available
+      directory={createSnapshotStore(state({ groups: [providerGroup('openrouter', 'OpenRouter', 15)], current: null }))}
+      load={vi.fn()} resolveText={resolveText} select={onlyLargeSelect} t={t} />)
+
+    fireEvent.click(screen.getByRole('button', { name: '请选择模型' }))
+    const onlySearch = screen.getByRole('searchbox')
+    expect(document.activeElement).toBe(onlySearch)
+    const onlyToggle = within(screen.getByRole('group', { name: 'OpenRouter' })).getByRole('menuitem')
+    expect(onlyToggle.getAttribute('aria-expanded')).toBe('false')
+    expect(onlySearch.getAttribute('aria-activedescendant')).toBe(onlyToggle.id)
+
+    fireEvent.keyDown(onlySearch, { key: toggleKey })
+    expect(onlyToggle.getAttribute('aria-expanded')).toBe('true')
+    expect(onlyLargeSelect).not.toHaveBeenCalled()
+    expect(onlySearch.getAttribute('aria-activedescendant')).toBe(onlyToggle.id)
+
+    fireEvent.keyDown(onlySearch, { key: 'ArrowDown' })
+    const firstModel = screen.getByRole('menuitemradio', { name: 'OpenRouter Model 1' })
+    expect(onlySearch.getAttribute('aria-activedescendant')).toBe(firstModel.id)
+    fireEvent.keyDown(onlySearch, { key: 'Enter' })
+    expect(onlyLargeSelect).toHaveBeenCalledWith({ provider: 'openrouter', model: 'openrouter-model-1' })
+    await waitFor(() => { expect(screen.queryByRole('group', { name: '模型与推理等级' })).toBeNull() })
+  })
+
+  it('locks group toggles while a selection is pending and keeps a large pending group expanded with its spinner visible', () => {
+    const groups = [
+      ...state().groups,
+      providerGroup('openrouter', 'OpenRouter', 13),
+      providerGroup('together', 'Together', 13),
+    ]
+    const pendingSelection: ModelSelection = { provider: 'openrouter', model: 'openrouter-model-4' }
+    const directory = createSnapshotStore(state({
+      groups,
+      status: 'selecting',
+      pending: pendingSelection,
+    }))
+    render(<ModelSelect {...responsiveHooks()} renderSlot={renderLabel} locked={false} available
+      directory={directory} load={vi.fn()} resolveText={resolveText} select={vi.fn()} t={t} />)
+
+    fireEvent.click(screen.getByRole('button', { name: /选择模型/ }))
+    fireEvent.click(screen.getByRole('menuitem', { name: /^模型/ }))
+
+    const openrouterGroup = screen.getByRole('group', { name: 'OpenRouter' })
+    const openrouterToggle = within(openrouterGroup).getByRole('menuitem')
+    expect(openrouterToggle.getAttribute('aria-expanded')).toBe('true')
+    expect(openrouterToggle.hasAttribute('disabled')).toBe(true)
+    const pendingRow = within(openrouterGroup).getByRole('menuitemradio', { name: 'OpenRouter Model 4' })
+    expect(pendingRow.querySelector('[data-state="ongoing"]')).not.toBeNull()
+
+    const togetherGroup = screen.getByRole('group', { name: 'Together' })
+    const togetherToggle = within(togetherGroup).getByRole('menuitem')
+    expect(togetherToggle.getAttribute('aria-expanded')).toBe('false')
+    expect(togetherToggle.hasAttribute('disabled')).toBe(true)
+
+    // Clicking disabled toggles does nothing.
+    fireEvent.click(openrouterToggle)
+    fireEvent.click(togetherToggle)
+    expect(openrouterToggle.getAttribute('aria-expanded')).toBe('true')
+    expect(togetherToggle.getAttribute('aria-expanded')).toBe('false')
+
+    cleanup()
+
+    // With highlight anchored on a collapsed large group header (index 0) and busy, Enter does not toggle it.
+    render(<ModelSelect {...responsiveHooks()} renderSlot={renderLabel} locked={false} available
+      directory={createSnapshotStore(state({
+        groups: [providerGroup('openrouter', 'OpenRouter', 13)],
+        current: null,
+        status: 'selecting',
+        pending: { provider: 'deepseek-official', model: 'deepseek-v4-flash' },
+      }))}
+      load={vi.fn()} resolveText={resolveText} select={vi.fn()} t={t} />)
+
+    fireEvent.click(screen.getByRole('button', { name: '请选择模型' }))
+    const busySearch = screen.getByRole('searchbox')
+    const busyToggle = within(screen.getByRole('group', { name: 'OpenRouter' })).getByRole('menuitem')
+    expect(busyToggle.hasAttribute('disabled')).toBe(true)
+    expect(busyToggle.getAttribute('aria-expanded')).toBe('false')
+    expect(busySearch.getAttribute('aria-activedescendant')).toBe(busyToggle.id)
+    fireEvent.keyDown(busySearch, { key: 'Enter' })
+    expect(busyToggle.getAttribute('aria-expanded')).toBe('false')
+    expect(within(screen.getByRole('group', { name: 'OpenRouter' })).queryAllByRole('menuitemradio')).toHaveLength(0)
+  })
+
+  it('clears data-stuck immediately when a sticky collapsible group is collapsed', () => {
+    class StubIO {
+      observe = vi.fn()
+      unobserve = vi.fn()
+      disconnect = vi.fn()
+      takeRecords = vi.fn(() => [])
+    }
+    class StubRO {
+      observe = vi.fn()
+      unobserve = vi.fn()
+      disconnect = vi.fn()
+    }
+    vi.stubGlobal('IntersectionObserver', StubIO)
+    vi.stubGlobal('ResizeObserver', StubRO)
+    onTestFinished(() => { vi.unstubAllGlobals() })
+
+    const groups = [
+      ...state().groups,
+      providerGroup('openrouter', 'OpenRouter', 13),
+    ]
+    render(<ModelSelect {...responsiveHooks()} renderSlot={renderLabel} locked={false} available
+      directory={createSnapshotStore(state({
+        groups,
+        current: { provider: 'openrouter', model: 'openrouter-model-1' },
+      }))}
+      load={vi.fn()} resolveText={resolveText} select={vi.fn()} t={t} />)
+
+    fireEvent.click(screen.getByRole('button', { name: /选择模型/ }))
+    fireEvent.click(screen.getByRole('menuitem', { name: /^模型/ }))
+
+    const toggle = within(screen.getByRole('group', { name: 'OpenRouter' })).getByRole('menuitem')
+    toggle.setAttribute('data-stuck', '')
+    expect(toggle.hasAttribute('data-stuck')).toBe(true)
+    fireEvent.click(toggle)
+    expect(toggle.getAttribute('aria-expanded')).toBe('false')
+    expect(toggle.hasAttribute('data-stuck')).toBe(false)
+  })
+})

@@ -31,6 +31,7 @@ export const zh = {
   'search.placeholder': '搜索模型…',
   'search.clear': '清除搜索',
   'search.empty': '没有匹配的模型。',
+  'group.toggleAria': '{name}，{count} 个模型',
   'empty.models': '暂无可用模型',
   'empty.efforts': '当前模型未提供推理等级。',
 } satisfies Record<string, string>
@@ -61,6 +62,7 @@ export const en = {
   'search.placeholder': 'Search models…',
   'search.clear': 'Clear search',
   'search.empty': 'No matching models.',
+  'group.toggleAria': '{name}, {count} models',
   'empty.models': 'No models available.',
   'empty.efforts': 'This model provides no reasoning effort levels.',
 } satisfies Record<ModelKey, string>
@@ -88,6 +90,7 @@ export const ja = {
   'search.placeholder': 'モデルを検索…',
   'search.clear': '検索をクリア',
   'search.empty': '一致するモデルがありません。',
+  'group.toggleAria': '{name}、{count} 件のモデル',
   'empty.models': '利用可能なモデルがありません。',
   'empty.efforts': 'このモデルには推論強度の設定がありません。',
 } satisfies Record<keyof typeof en, string>
@@ -115,6 +118,7 @@ export const es = {
   'search.placeholder': 'Buscar modelos…',
   'search.clear': 'Borrar búsqueda',
   'search.empty': 'No hay modelos coincidentes.',
+  'group.toggleAria': '{name}, {count} modelos',
   'empty.models': 'No hay modelos disponibles.',
   'empty.efforts': 'Este modelo no proporciona niveles de esfuerzo de razonamiento.',
 } satisfies Record<keyof typeof en, string>
@@ -142,6 +146,7 @@ export const fr = {
   'search.placeholder': 'Rechercher des modèles…',
   'search.clear': 'Effacer la recherche',
   'search.empty': 'Aucun modèle correspondant.',
+  'group.toggleAria': '{name}, {count} modèles',
   'empty.models': 'Aucun modèle disponible.',
   'empty.efforts': 'Ce modèle ne fournit aucun niveau d’effort de raisonnement.',
 } satisfies Record<keyof typeof en, string>
@@ -169,6 +174,7 @@ export const de = {
   'search.placeholder': 'Modelle suchen…',
   'search.clear': 'Suche löschen',
   'search.empty': 'Keine passenden Modelle.',
+  'group.toggleAria': '{name}, {count} Modelle',
   'empty.models': 'Keine Modelle verfügbar.',
   'empty.efforts': 'Dieses Modell liefert keine Argumentationsaufwandsstufen.',
 } satisfies Record<keyof typeof en, string>
@@ -196,6 +202,7 @@ export const ru = {
   'search.placeholder': 'Поиск моделей…',
   'search.clear': 'Очистить поиск',
   'search.empty': 'Нет подходящих моделей.',
+  'group.toggleAria': '{name}, {count} моделей',
   'empty.models': 'Нет доступных моделей.',
   'empty.efforts': 'Эта модель не обеспечивает обоснования уровней усилий.',
 } satisfies Record<keyof typeof en, string>
@@ -223,6 +230,7 @@ export const pt = {
   'search.placeholder': 'Pesquisar modelos…',
   'search.clear': 'Limpar pesquisa',
   'search.empty': 'Não há modelos correspondentes.',
+  'group.toggleAria': '{name}, {count} modelos',
   'empty.models': 'Nenhum modelo disponível.',
   'empty.efforts': 'Este modelo não fornece níveis de esforço de raciocínio.',
 } satisfies Record<keyof typeof en, string>
