@@ -1,6 +1,6 @@
 /** Workspace rename, Manage folders, and removal dialogs, keyed by their captured request. */
 import type { ReactNode } from 'react'
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Button, Modal } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { WorkspaceId, WorkspaceView } from '@deepseek-ai/dsh-api-workspace-controller/client'
 import type { DirectoryFlowOwnerProps, WorkspaceActionRequest, WorkspaceBrowserProps } from '../contract/slots.ts'
@@ -34,12 +34,12 @@ export function WorkspaceDialogs({
     && workspaces.some(w => w.workspaceId !== renameTarget.workspaceId && w.title === renameTrimmed)
   const renameBlocked = renaming || renameTrimmed === ''
     || renameTarget === null || renameTrimmed === renameTarget.storedTitle || renameDuplicate
-  const closeRename = () => {
+  const closeRename = useCallback((): void => {
     if (renaming) return
     settleWorkspaceAction()
     setRenameError(null)
-  }
-  const confirmRename = () => {
+  }, [renaming, settleWorkspaceAction])
+  const confirmRename = useCallback((): void => {
     if (renameBlocked) return
     setRenaming(true)
     setRenameError(null)
@@ -50,7 +50,7 @@ export function WorkspaceDialogs({
       setRenaming(false)
       setRenameError(reason instanceof Error ? reason.message : String(reason))
     })
-  }
+  }, [renameBlocked, renameTarget, renameTrimmed, renameWorkspace, settleWorkspaceAction])
 
   const deleteTarget = request.action === 'delete' ? request : null
   const [deleting, setDeleting] = useState(false)
@@ -63,12 +63,12 @@ export function WorkspaceDialogs({
     setDeleteCommittedId(null)
     settleWorkspaceAction()
   }, [deleteCommittedId, workspaces, settleWorkspaceAction])
-  const closeDelete = () => {
+  const closeDelete = useCallback((): void => {
     if (deleting) return
     settleWorkspaceAction()
     setDeleteError(null)
-  }
-  const confirmDelete = () => {
+  }, [deleting, settleWorkspaceAction])
+  const confirmDelete = useCallback((): void => {
     /* v8 ignore next -- the Modal is absent without a target and its button is disabled while deleting. */
     if (deleting || deleteTarget === null) return
     setDeleting(true)
@@ -83,16 +83,20 @@ export function WorkspaceDialogs({
       setDeleting(false)
       setDeleteError(reason instanceof Error ? reason.message : String(reason))
     })
-  }
+  }, [deleteTarget, deleteWorkspace, deleting])
 
   // The Workspace as it is now: a Workspace removed while the request waits has no folders to manage.
   const foldersTarget = request.action === 'folders'
     ? workspaces.find(workspace => workspace.workspaceId === request.workspaceId)
     : undefined
   const foldersGone = request.action === 'folders' && foldersTarget === undefined
+  const foldersTargetId = foldersTarget?.workspaceId
   useEffect(() => {
     if (foldersGone) settleWorkspaceAction()
   }, [foldersGone, settleWorkspaceAction])
+  const saveFolders = useCallback((paths: readonly string[]): Promise<void> => (
+    foldersTargetId === undefined ? Promise.resolve() : updateWorkspacePaths(foldersTargetId, paths)
+  ), [foldersTargetId, updateWorkspacePaths])
 
   return <>
     {foldersTarget !== undefined && (
@@ -102,7 +106,7 @@ export function WorkspaceDialogs({
         remote={foldersTarget.agentPreset !== undefined}
         flowAvailable={flowAvailable}
         renderDirectoryFlow={renderDirectoryFlow}
-        onSave={paths => updateWorkspacePaths(foldersTarget.workspaceId, paths)}
+        onSave={saveFolders}
         onClose={settleWorkspaceAction}
         t={t}
       />

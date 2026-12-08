@@ -4,10 +4,15 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
+import {
+  createUnpublishedSession,
+  MemorySessionDataService,
+  mountAgentLoopTestDependencies,
+  mountAgentLoopTestHarness,
+} from '@deepseek-ai/dsh-agent-loop-testkit'
 import LocalFileSystem from '@deepseek-ai/dsh-fs-local'
 import SandboxPolicyService from '@deepseek-ai/dsh-sandbox-policy'
-import { Session, type SessionId } from '@deepseek-ai/dsh-session'
+import type { SessionId } from '@deepseek-ai/dsh-session'
 import { brandString } from '@deepseek-ai/dsh-brand'
 
 const cleanups: Array<() => Promise<unknown>> = []
@@ -47,7 +52,14 @@ describe('recorded Session workspace roots', () => {
     expect(context).toContain(`Additional writable directories: ${JSON.stringify([shared, lib])}`)
 
     // A detached copy of the same log is not an Agent start and receives nothing.
-    const copy = Session.create(session.id, session.snapshotEvents(), session.header)
+    const fixtureCtx = new Context()
+    cleanups.push(() => fixtureCtx.fiber.dispose())
+    await fixtureCtx.plugin(MemorySessionDataService)
+    const copy = await createUnpublishedSession(fixtureCtx, {
+      id: session.id,
+      seed: session.snapshotEvents(),
+      header: session.header,
+    })
     expect(copy.additionalPaths).toEqual([lib])
     expect(ctx.sandboxPolicy.resolve({ session: copy }).additionalWritableRoots).toEqual([shared])
 
