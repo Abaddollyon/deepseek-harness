@@ -29,11 +29,12 @@
  */
 import { MenuGroup, MenuSurface, observeStickyMenuGroups } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import {
-  useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore,
-  type CSSProperties, type KeyboardEvent, type FocusEvent,
+  useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore,
+  type ChangeEvent, type CSSProperties, type KeyboardEvent, type FocusEvent,
 } from 'react'
 import clsx from 'clsx'
-import type { ModelReasoningEffort, ModelSelection } from '@deepseek-ai/dsh-api-remotes/client'
+import type { ModelSelection } from '@deepseek-ai/dsh-api-remotes/client'
+import type { ModelReasoningEffort } from '@deepseek-ai/dsh-api-settings-controller/types'
 import {
   IconCheckOutlineRegular, IconChevronDownOutlineRegular, IconChevronRightOutlineRegular, IconCloseFillRegular,
   IconDataOutlineRegular, IconWarningOutlineRegular, Input, StateDot, Tag, Toast,
@@ -59,6 +60,18 @@ type DrilledPane = Exclude<Pane, { kind: 'root' }>
 const ROOT_PANE: Pane = { kind: 'root' }
 const MODEL_PANE: DrilledPane = { kind: 'model' }
 const EFFORT_PANE: DrilledPane = { kind: 'effort' }
+
+/** Provider groups above this size collapse by default until expanded or filtered. */
+const COLLAPSE_GROUP_THRESHOLD = 12
+
+/** One keyboard-navigable entry in the model pane: a collapsible group header or a model row. */
+type ModelNavItem =
+  | { kind: 'group'; groupId: string; expanded: boolean }
+  | { kind: 'model'; provider: string; model: string }
+
+// DeepSeek's own routes accept `off` in requests, but conversations with thinking
+// disabled give poor results, so the seat offers it only as the model's default.
+const OFF_HIDDEN_PROVIDERS: ReadonlySet<string> = new Set(['deepseek-account', 'deepseek-official'])
 
 /** One dynamic effort row; undefined means preserve the provider default. */
 interface EffortChoice {
@@ -88,6 +101,7 @@ export function ModelSelect(
   const [pane, setPane] = useState<Pane>(ROOT_PANE)
   const [query, setQuery] = useState('')
   const [highlightedIndex, setHighlightedIndex] = useState<number | null>(null)
+  const [groupOverrides, setGroupOverrides] = useState<Readonly<Record<string, boolean>>>({})
   const [selectionFocus, setSelectionFocus] = useState(false)
   // The in-menu error strip serves catalog loads (its Retry re-runs the
   // load); a rejected SELECTION announces through the transient toast
@@ -127,6 +141,8 @@ export function ModelSelect(
           : { reasoningEffort: model.reasoning.defaultEffort },
       } satisfies ModelSelection,
     }))), [groups])
+  const { pending } = state
+  const busy = pending !== null
   const showSearch = choices.length > 4
   const groupIndexes = useMemo(() => groups.map(group => ({
     group, index: new TextSearchIndex(group.models, model => ({ fuzzy: [model.name, model.id], substring: [model.description] })),
@@ -134,12 +150,40 @@ export function ModelSelect(
   const filteredGroups = useMemo(() => groupIndexes.map(({ group, index }) => ({
     ...group, models: index.search(showSearch ? query : ''),
   })).filter(group => group.models.length > 0), [groupIndexes, query, showSearch])
-  const visibleModels = useMemo(() => filteredGroups.flatMap(group => group.models.map(model => ({
-    provider: group.id, model: model.id,
-  }))), [filteredGroups])
-  const currentVisibleIndex = visibleModels.findIndex(model =>
-    model.provider === state.current?.provider && model.model === state.current.model)
-  const activeModelIndex = Math.min(highlightedIndex ?? Math.max(0, currentVisibleIndex), visibleModels.length - 1)
+  const hasSearchQuery = showSearch && query.trim() !== ''
+  const renderGroups = useMemo(() => filteredGroups.map((group) => {
+    const isLarge = group.models.length > COLLAPSE_GROUP_THRESHOLD
+    const collapsible = !hasSearchQuery && isLarge
+    const containsSelected = (state.current?.provider === group.id
+      && group.models.some(model => model.id === state.current?.model))
+      || (pending?.provider === group.id && group.models.some(model => model.id === pending.model))
+    const expanded = !collapsible || (groupOverrides[group.id] ?? containsSelected)
+    return { group, collapsible, expanded }
+  }), [filteredGroups, hasSearchQuery, state.current, pending, groupOverrides])
+  const navItems = useMemo<readonly ModelNavItem[]>(() => {
+    const items: ModelNavItem[] = []
+    for (const { group, collapsible, expanded } of renderGroups) {
+      if (collapsible) items.push({ kind: 'group', groupId: group.id, expanded })
+      if (expanded) {
+        for (const model of group.models) {
+          items.push({ kind: 'model', provider: group.id, model: model.id })
+        }
+      }
+    }
+    return items
+  }, [renderGroups])
+  const currentVisibleIndex = navItems.findIndex(item =>
+    item.kind === 'model' && item.provider === state.current?.provider && item.model === state.current.model)
+  const activeNavIndex = navItems.length === 0
+    ? -1
+    : Math.min(highlightedIndex ?? Math.max(0, currentVisibleIndex), navItems.length - 1)
+  const activeNavItem = activeNavIndex < 0 ? undefined : navItems[activeNavIndex]
+  let activeDescendant: string | undefined
+  if (activeNavItem !== undefined) {
+    activeDescendant = activeNavItem.kind === 'group'
+      ? `${id}-group-${activeNavIndex}`
+      : `${id}-model-${activeNavIndex}`
+  }
   const selectedIndex = state.current === null
     ? -1
     : choices.findIndex(c => c.selection.provider === state.current?.provider && c.selection.model === state.current.model)
@@ -153,20 +197,23 @@ export function ModelSelect(
       : effectiveEffort === undefined
         ? t('effort.providerDefault')
         : reasoning.efforts.find(level => level.id === effectiveEffort)?.name ?? effectiveEffort
-  const effortChoices = useMemo<readonly EffortChoice[]>(() => reasoning === undefined
-    ? []
-    : [
+  const hidesOff = currentChoice !== undefined && OFF_HIDDEN_PROVIDERS.has(currentChoice.selection.provider)
+  const effortChoices = useMemo<readonly EffortChoice[]>(() => {
+    if (reasoning === undefined) return []
+    const offered = hidesOff
+      ? reasoning.efforts.filter(effort => effort.id !== 'off' || effort.id === reasoning.defaultEffort)
+      : reasoning.efforts
+    return [
       ...reasoning.defaultEffort === undefined
         ? [{ key: 'provider-default', effort: undefined, label: t('effort.providerDefault') }]
         : [],
-      ...reasoning.efforts.map((effort: ModelReasoningEffort) => ({
+      ...offered.map((effort: ModelReasoningEffort) => ({
         key: `effort:${effort.id}`,
         effort: effort.id,
         label: effort.name,
       })),
-    ], [reasoning, t])
-  const { pending } = state
-  const busy = pending !== null
+    ]
+  }, [reasoning, hidesOff, t])
 
   const reload = (): void => {
     lastActionRef.current = 'load'
@@ -238,13 +285,25 @@ export function ModelSelect(
     const viewport = groupsRef.current
     if (viewport === null) return
     return observeStickyMenuGroups(viewport)
-  }, [available, open, pane, filteredGroups])
+  }, [available, open, pane, renderGroups])
 
   useLayoutEffect(() => {
-    if (open && pane.kind === 'model' && activeModelIndex >= 0) {
-      itemRefs.current[activeModelIndex]?.scrollIntoView({ block: 'nearest' })
+    if (open && pane.kind === 'model') {
+      itemRefs.current.length = navItems.length
+      if (activeNavIndex >= 0) {
+        itemRefs.current[activeNavIndex]?.scrollIntoView({ block: 'nearest' })
+      }
     }
-  }, [open, pane, activeModelIndex, visibleModels])
+  }, [open, pane, activeNavIndex, navItems])
+
+  const changeQuery = useCallback((next: string): void => {
+    setQuery(next)
+    setHighlightedIndex(0)
+  }, [])
+  const updateQuery = useCallback((event: ChangeEvent<HTMLInputElement>): void => {
+    changeQuery(event.target.value)
+  }, [changeQuery])
+  const dismissToast = useCallback((): void => { setToast(null) }, [])
 
   if (!available) return null
 
@@ -253,15 +312,11 @@ export function ModelSelect(
     triggerRef.current?.focus()
     setQuery('')
     setHighlightedIndex(null)
+    setGroupOverrides({})
     if (currentChoice === undefined) paneFocus.current = 'drill'
     setPane(currentChoice === undefined ? MODEL_PANE : ROOT_PANE)
     setOpen(true)
     reload()
-  }
-
-  const changeQuery = (next: string): void => {
-    setQuery(next)
-    setHighlightedIndex(0)
   }
 
   const close = (restoreFocus = false): void => {
@@ -278,8 +333,15 @@ export function ModelSelect(
   const drill = (next: DrilledPane): void => {
     setQuery('')
     setHighlightedIndex(null)
+    setGroupOverrides({})
     paneFocus.current = 'drill'
     setPane(next)
+  }
+
+  const toggleGroup = (groupId: string, nextExpanded: boolean, headerIndex: number): void => {
+    if (busy) return
+    setGroupOverrides(prev => ({ ...prev, [groupId]: nextExpanded }))
+    setHighlightedIndex(headerIndex)
   }
 
   /** Leave a drilled pane for the root one, handing the keyboard back to its cell. */
@@ -329,9 +391,9 @@ export function ModelSelect(
     }
     if (pane.kind === 'model' && showSearch && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
       event.preventDefault()
-      if (!busy && visibleModels.length > 0) {
+      if (!busy && navItems.length > 0) {
         const direction = event.key === 'ArrowDown' ? 1 : -1
-        setHighlightedIndex((activeModelIndex + direction + visibleModels.length) % visibleModels.length)
+        setHighlightedIndex((activeNavIndex + direction + navItems.length) % navItems.length)
         searchRef.current?.focus()
       }
       return
@@ -339,10 +401,16 @@ export function ModelSelect(
     // The search field is the model pane's only text input.
     if (pane.kind === 'model' && showSearch && event.target === searchRef.current
       && (event.key === 'Enter' || (event.key === 'Tab' && !event.shiftKey))) {
-      if (event.key === 'Tab' && visibleModels.length === 0) return
+      if (event.key === 'Tab' && navItems.length === 0) return
       event.preventDefault()
-      const highlighted = visibleModels[activeModelIndex]
-      if (!busy && highlighted !== undefined) choose(highlighted)
+      const highlighted = navItems[activeNavIndex]
+      if (!busy && highlighted !== undefined) {
+        if (highlighted.kind === 'group') {
+          toggleGroup(highlighted.groupId, !highlighted.expanded, activeNavIndex)
+        } else {
+          choose({ provider: highlighted.provider, model: highlighted.model })
+        }
+      }
       return
     }
     // Tab settles like Enter and Shift+Tab leaves like Escape, so the menu's
@@ -472,10 +540,49 @@ export function ModelSelect(
     </span>
   )
   let itemIndex = 0
-  let modelIndex = 0
+  let navIndex = 0
   const itemRef = () => {
     const at = itemIndex++
     return (node: HTMLButtonElement | null) => { itemRefs.current[at] = node }
+  }
+  const renderModelOption = (
+    group: (typeof filteredGroups)[number],
+    model: (typeof filteredGroups)[number]['models'][number],
+  ) => {
+    const index = navIndex++
+    const selected = state.current?.provider === group.id && state.current.model === model.id
+    return (
+      <button
+        ref={itemRef()}
+        type="button"
+        role="menuitemradio"
+        aria-checked={selected}
+        id={`${id}-model-${index}`}
+        tabIndex={showSearch ? -1 : 0}
+        onFocus={() => { setHighlightedIndex(index) }}
+        data-highlighted={index === activeNavIndex ? '' : undefined}
+        className={clsx(
+          css.option, css.modelOption, selected && css.selected, index === activeNavIndex && css.optionActive,
+        )}
+        onMouseMove={busy || index === activeNavIndex ? undefined : () => {
+          if (showSearch) setHighlightedIndex(index)
+          else itemRefs.current[index]?.focus()
+        }}
+        key={model.id}
+        title={model.name}
+        disabled={busy}
+        onClick={() => { choose({ provider: group.id, model: model.id }) }}
+      >
+        <span className={css.optionCopy}>
+          <span className={css.modelName}>{renderModelLabel(group.provider, model, 'option', selected)}</span>
+        </span>
+        <span className={css.check}>
+          {pending?.provider === group.id && pending.model === model.id
+            ? <StateDot state="ongoing" />
+            : selected ? <IconCheckOutlineRegular /> : null}
+        </span>
+      </button>
+    )
   }
 
   return (
@@ -577,11 +684,11 @@ export function ModelSelect(
                   role="searchbox"
                   aria-label={t('search.placeholder')}
                   aria-controls={`${id}-models`}
-                  aria-activedescendant={activeModelIndex < 0 ? undefined : `${id}-model-${activeModelIndex}`}
+                  aria-activedescendant={activeDescendant}
                   placeholder={t('search.placeholder')}
                   value={query}
                   readOnly={busy}
-                  onChange={(event) => { changeQuery(event.target.value) }}
+                  onChange={updateQuery}
                 />
                 {query !== '' && (
                   <button
@@ -621,46 +728,52 @@ export function ModelSelect(
                 aria-label={t('menu.model')}
                 hidden={filteredGroups.length === 0}
               >
-                {filteredGroups.map((group) => {
+                {renderGroups.map(({ group, collapsible, expanded }, groupIndex) => {
+                  if (!collapsible) {
+                    return (
+                      <MenuGroup key={group.id} label={group.provider.name}>
+                        {group.models.map(model => renderModelOption(group, model))}
+                      </MenuGroup>
+                    )
+                  }
+                  const headingId = `${id}-group-heading-${groupIndex}`
+                  const headerIndex = navIndex++
                   return (
-                    <MenuGroup key={group.id} label={group.provider.name}>
-                      {group.models.map((model) => {
-                        const index = modelIndex++
-                        const selected = state.current?.provider === group.id && state.current.model === model.id
-                        return (
-                          <button
-                            ref={itemRef()}
-                            type="button"
-                            role="menuitemradio"
-                            aria-checked={selected}
-                            id={`${id}-model-${index}`}
-                            tabIndex={showSearch ? -1 : 0}
-                            onFocus={() => { setHighlightedIndex(index) }}
-                            data-highlighted={index === activeModelIndex ? '' : undefined}
-                            className={clsx(
-                              css.option, css.modelOption, selected && css.selected, index === activeModelIndex && css.optionActive,
-                            )}
-                            onMouseMove={busy || index === activeModelIndex ? undefined : () => {
-                              if (showSearch) setHighlightedIndex(index)
-                              else itemRefs.current[index]?.focus()
-                            }}
-                            key={model.id}
-                            title={model.name}
-                            disabled={busy}
-                            onClick={() => { choose({ provider: group.id, model: model.id }) }}
-                          >
-                            <span className={css.optionCopy}>
-                              <span className={css.modelName}>{renderModelLabel(group.provider, model, 'option', selected)}</span>
-                            </span>
-                            <span className={css.check}>
-                              {pending?.provider === group.id && pending.model === model.id
-                                ? <StateDot state="ongoing" />
-                                : selected ? <IconCheckOutlineRegular /> : null}
-                            </span>
-                          </button>
-                        )
-                      })}
-                    </MenuGroup>
+                    <section
+                      key={group.id}
+                      role="group"
+                      aria-labelledby={headingId}
+                      data-menu-group=""
+                      className={css.collapsibleGroup}
+                    >
+                      <span aria-hidden="true" data-menu-group-start="" className={css.groupStart} />
+                      <button
+                        ref={itemRef()}
+                        type="button"
+                        role="menuitem"
+                        id={`${id}-group-${headerIndex}`}
+                        aria-expanded={expanded}
+                        aria-label={t('group.toggleAria', { name: group.provider.name, count: group.models.length })}
+                        data-menu-group-heading=""
+                        data-highlighted={headerIndex === activeNavIndex ? '' : undefined}
+                        tabIndex={showSearch ? -1 : 0}
+                        disabled={busy}
+                        className={clsx(css.groupToggle, headerIndex === activeNavIndex && css.groupToggleActive)}
+                        onFocus={() => { setHighlightedIndex(headerIndex) }}
+                        onMouseMove={busy || headerIndex === activeNavIndex ? undefined : () => {
+                          if (showSearch) setHighlightedIndex(headerIndex)
+                          else itemRefs.current[headerIndex]?.focus()
+                        }}
+                        onClick={() => { toggleGroup(group.id, !expanded, headerIndex) }}
+                      >
+                        <span id={headingId} className={css.groupToggleLabel}>{group.provider.name}</span>
+                        <span className={css.groupToggleMeta} aria-hidden="true">
+                          <span className={css.groupCount}>{group.models.length}</span>
+                          <IconChevronRightOutlineRegular className={clsx(css.groupChevron, expanded && css.groupChevronExpanded)} />
+                        </span>
+                      </button>
+                      {expanded && group.models.map(model => renderModelOption(group, model))}
+                    </section>
                   )
                 })}
               </div>
@@ -719,7 +832,7 @@ export function ModelSelect(
           text={toast.text}
           icon={<IconWarningOutlineRegular />}
           anchor={rootRef.current?.closest<HTMLElement>('[data-composer-card]') ?? null}
-          onDone={() => { setToast(null) }}
+          onDone={dismissToast}
         />
       )}
     </div>

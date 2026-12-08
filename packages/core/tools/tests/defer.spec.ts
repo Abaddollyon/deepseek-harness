@@ -17,8 +17,10 @@ import { TOOL_SEARCH_NAME, ToolEntries, ToolStep } from '@deepseek-ai/dsh-tools/
 import type { ToolDeferConfig, ToolExecution, ToolExecutionResult, ToolRegistry } from '@deepseek-ai/dsh-tools'
 import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import { executeModelToolFixture } from '@deepseek-ai/dsh-tool-testkit'
+import { createUnpublishedSession, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import { byToolName, compileToolDeferPolicy, firstSentence, searchTools } from '../src/defer.ts'
 
 const signal = new AbortController().signal
@@ -26,10 +28,10 @@ const signal = new AbortController().signal
 /** A logged request header the resume seeding reads, or none for a new Session. */
 type LoggedHeader = { tools?: ToolSchema[] } | undefined
 
-function agentWith(id: string, header?: LoggedHeader): Agent {
-  const session = Session.create(SessionId(id))
+async function agentWith(ctx: Context, id: string, header?: LoggedHeader): Promise<Agent> {
+  const session = await createUnpublishedSession(ctx, { id: SessionId(id) })
   vi.spyOn(session, 'requestHeader').mockReturnValue(header as ReturnType<Session['requestHeader']>)
-  return { id: session.id, session } as Agent
+  return { id: session.id, session } as unknown as Agent
 }
 
 function register(ctx: Context, name: string, description = `The ${name} tool. More detail follows here.`): void {
@@ -44,6 +46,7 @@ function register(ctx: Context, name: string, description = `The ${name} tool. M
 
 async function setup(defer?: ToolDeferConfig) {
   const ctx = new Context()
+  await ctx.plugin(MemorySessionDataService)
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt, {})
   await ctx.plugin(ToolRuntime, defer === undefined ? {} : { defer })
@@ -158,8 +161,8 @@ describe('deferral in the registry', () => {
 
   it('activates found tools for the calling agent from its next request', async () => {
     const { ctx } = await setup({ include: ['gbrain_*', 'mcp__*'] })
-    const agent = agentWith('native-agent')
-    const other = agentWith('other-agent')
+    const agent = await agentWith(ctx, 'native-agent')
+    const other = await agentWith(ctx, 'other-agent')
     for (const scoped of [agent, other]) await scopeOf(ctx, scoped)
     expect(await wireNames(ctx, agent)).toEqual(['bash', TOOL_SEARCH_NAME])
     expect(ctx.tools.get(TOOL_SEARCH_NAME, agent)?.name).toBe(TOOL_SEARCH_NAME)
@@ -182,7 +185,7 @@ describe('deferral in the registry', () => {
 
   it('lists deferred tools by name for a native agent, unchanged by its activations', async () => {
     const { ctx } = await setup({ include: ['gbrain_*', 'mcp__*'] })
-    const agent = agentWith('native-index')
+    const agent = await agentWith(ctx, 'native-index')
     await scopeOf(ctx, agent)
     const before = await indexOf(ctx, agent)
     expect(before).toBe([
@@ -205,7 +208,7 @@ describe('deferral in the registry', () => {
 
   it('renders the index only through a root that lists deferred tools there', async () => {
     const { ctx } = await setup({ include: ['gbrain_*'] })
-    const agent = agentWith('declares-all')
+    const agent = await agentWith(ctx, 'declares-all')
     const scoped = await scopeOf(ctx, agent)
     const entries = new ToolEntries('declares-all')
     const declaresAll: ToolRegistry = {
@@ -221,7 +224,7 @@ describe('deferral in the registry', () => {
 
   it('keeps deferred tools callable inside a captured ToolStep and reveals them on the next step after tool_search', async () => {
     const { ctx } = await setup({ include: ['gbrain_*'] })
-    const agent = agentWith('step-agent')
+    const agent = await agentWith(ctx, 'step-agent')
     await scopeOf(ctx, agent)
     const firstStep = ToolStep.capture(ctx.tools, agent)
     const firstAssembly = await ctx.systemPrompt.assemble({ scope: agent, toolStep: firstStep })
@@ -246,7 +249,7 @@ describe('deferral in the registry', () => {
 
   it('registers the native index for a scoped policy and on the first deferLoading tool', async () => {
     const scoped = await setup()
-    const agent = agentWith('scoped-index')
+    const agent = await agentWith(scoped.ctx, 'scoped-index')
     const agentCtx = await scopeOf(scoped.ctx, agent)
     const dispose = agentCtx.tools.deferAs({ include: ['gbrain_put_page'] })
     expect(await indexOf(scoped.ctx, agent)).toContain('- `gbrain_put_page` — The gbrain_put_page tool.')
@@ -275,8 +278,8 @@ describe('deferral in the registry', () => {
 
   it('restores a resumed agent\'s activations from the tools its logged request header declared', async () => {
     const { ctx } = await setup({ include: ['gbrain_*'] })
-    const resumed = agentWith('resumed', { tools: [{ name: 'bash', description: '', parameters: {} }, { name: 'gbrain_put_page', description: '', parameters: {} }] })
-    const fresh = agentWith('fresh')
+    const resumed = await agentWith(ctx, 'resumed', { tools: [{ name: 'bash', description: '', parameters: {} }, { name: 'gbrain_put_page', description: '', parameters: {} }] })
+    const fresh = await agentWith(ctx, 'fresh')
     for (const scoped of [resumed, fresh]) {
       await scopeOf(ctx, scoped)
       await ctx.serial('agent/created', { agent: scoped, source: 'resume' } as never)
@@ -298,7 +301,7 @@ describe('deferral in the registry', () => {
 
   it('shadows the deployment policy per scope and rejects a second declaration, an unscoped one, or the reserved name', async () => {
     const { ctx } = await setup({ include: ['gbrain_*'] })
-    const agent = agentWith('scoped')
+    const agent = await agentWith(ctx, 'scoped')
     const scoped = await scopeOf(ctx, agent)
     const dispose = scoped.tools.deferAs({ include: ['bash'] })
     expect(() => scoped.tools.deferAs({ include: ['x'] })).toThrow(/already declared/)

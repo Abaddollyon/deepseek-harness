@@ -10,9 +10,9 @@
 
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { CONTEXT_WINDOW_EXCEEDED_CODE, EMPTY_RESPONSE_CODE, isContextWindowExceededError, isQuotaExceededError, LlmError, QUOTA_EXCEEDED_CODE } from '@deepseek-ai/dsh-llm'
-import type { BuiltinLlmFailureCode, FinishReason, LlmFailure, StreamChunk, TokenUsage, ToolCallId } from '@deepseek-ai/dsh-llm'
+import type { BuiltinLlmFailureCode, FinishReason, LlmFailure, ProviderRequestId, StreamChunk, TokenUsage, ToolCallId } from '@deepseek-ai/dsh-llm'
 import { isContextOverflow } from '@earendil-works/pi-ai/utils/overflow'
-import type { AssistantMessage, AssistantMessageEvent, Usage as PiUsage } from '@earendil-works/pi-ai'
+import type { AssistantMessage, AssistantMessageEvent, ProviderResponse, Usage as PiUsage } from '@earendil-works/pi-ai'
 import { toPiReplayState } from './replay.ts'
 
 /**
@@ -51,39 +51,29 @@ const CODEX_USAGE_LIMIT_RESET = /\bTry again in ~(\d+) min\b/i
 // only that status; other wordings scan the whole message.
 const LEADING_HTTP_STATUS = /^[45]\d\d\b/
 
-// XXX(pi-ai upstream): pi-ai flattens the caught error to `error.message`
-// (api/anthropic-messages.js: `errorMessage = error instanceof Error ?
-// error.message : JSON.stringify(error)`), discarding the original Error and its
-// `cause` chain before it reaches us. undici carries the actionable transport
-// detail on `cause` (e.g. `SocketError: other side closed`) but hands the fetch
-// wrapper a bare `terminated`, so we are left pattern-matching terse words here.
-// If pi-ai ever forwards the original Error (or a fetch/dispatcher hook that lets
-// us capture the cause ourselves), classify on `code`/`cause` instead of text.
-function classifyPiAiError(message: string): BuiltinLlmFailureCode {
-  // HTTP/2 stream resets: nghttp2 reports a peer reset as `stream error:
-  // stream ID N; <CODE>; received from peer`. Both fragments are required:
-  // bare `stream error` is generic phrasing, and `received from peer` alone
-  // appears in unrelated wording (TLS certificates). Node renders the reset
-  // code as NGHTTP2_* and intermediaries name the RST_STREAM frame. The peer
-  // reset one stream, not the connection, so resending the request can succeed.
-  // Checked before status codes: the stream id can read like one (`stream ID 401;`).
-  if (/\bstream error\b/i.test(message) && /received from peer/i.test(message)) return 'TRANSPORT'
-  if (/RST_STREAM|NGHTTP2_/i.test(message)) return 'TRANSPORT'
-  // Checked before status codes: the stated reset can read like one (`~401 min`).
-  if (CODEX_USAGE_LIMIT.test(message)) return QUOTA_EXCEEDED_CODE
-  const statusSource = LEADING_HTTP_STATUS.exec(message)?.[0] ?? message
-  if (/\b(?:401|403)\b/.test(statusSource)) return 'AUTH'
-  if (isQuotaExceededError(message)) return QUOTA_EXCEEDED_CODE
-  if (/\b429\b/.test(statusSource) || /rate.?limit/i.test(message)) return 'RATE_LIMIT'
-  // A rejected request body (gateway or provider size cap): resending the
-  // same request cannot succeed, so it is invalid, not transient.
-  if (/\b413\b/.test(statusSource) || /failed to buffer the request body:\s*length limit exceeded|payload too large|request body too large/i.test(message)) return 'INVALID_REQUEST'
-  if (/\b400\b/.test(statusSource) || /invalid.?request/i.test(message)) return 'INVALID_REQUEST'
-  if (/\b5\d\d\b/.test(statusSource)) return 'SERVER'
-  // An overload reported in-stream without an HTTP status: codex-lb's
-  // `server_is_overloaded` failed response, Anthropic's `overloaded_error` SSE
-  // error, and the OpenAI overload sentence. Unknown failures stay unclassified.
-  if (/\b(?:servers? (?:are|is) (?:currently )?overloaded|overloaded_error|server_is_overloaded)\b/i.test(message)) return 'SERVER'
+/**
+ * HTTP/2 stream resets: nghttp2 reports a peer reset as `stream error:
+ * stream ID N; <CODE>; received from peer`. Both fragments are required:
+ * bare `stream error` is generic phrasing, and `received from peer` alone
+ * appears in unrelated wording (TLS certificates). Node renders the reset
+ * code as NGHTTP2_* and intermediaries name the RST_STREAM frame. The peer
+ * reset one stream, not the connection, so resending the request can succeed.
+ */
+function isHttp2StreamReset(message: string): boolean {
+  return (/\bstream error\b/i.test(message) && /received from peer/i.test(message))
+    || /RST_STREAM|NGHTTP2_/i.test(message)
+}
+
+/**
+ * Read a failure that never produced an HTTP status from its wording.
+ * pi-ai flattens the caught error to text (`withCauseDetail(error)` appends the
+ * `cause` message and code), so a dropped connection or an expired deadline
+ * reaches this module only as words.
+ * @param message - pi-ai's rendered error text.
+ * @returns the transport-level code the wording names, when it names one.
+ */
+function transportCode(message: string): Extract<BuiltinLlmFailureCode, 'TIMEOUT' | 'TRANSPORT'> | undefined {
+  if (isHttp2StreamReset(message)) return 'TRANSPORT'
   if (/\btime(?:d)?\s*out\b|timeout/i.test(message)) return 'TIMEOUT'
   // A stream truncated before the provider's terminal event: each pi-ai provider
   // throws its own wording when the wire closes mid-response without a terminal
@@ -106,13 +96,59 @@ function classifyPiAiError(message: string): BuiltinLlmFailureCode {
   }
   if (/\b(?:network|connection|socket|fetch)\b|\bECONN[A-Z]+\b/i.test(message)
     || /\b(?:other side closed|HTTP2 request did not get a response|WebSocket closed unexpectedly)\b/i.test(message)
-    // undici renders a mid-stream socket drop as a bare `terminated` (its
-    // `cause` — the real SocketError — was flattened away upstream); Node's
-    // stream layer says `Premature close`.
+    // undici renders a mid-stream socket drop as `terminated`; Node's stream
+    // layer says `Premature close`.
     || /\bterminated\b|premature close/i.test(message)) {
     return 'TRANSPORT'
   }
-  return 'PI_AI_ERROR'
+  return undefined
+}
+
+/**
+ * Classify one pi-ai failure.
+ * @param message - pi-ai's rendered error text.
+ * @param status - the HTTP status of the response that failed the call, when
+ *   pi-ai reported one; without it the status rules read the text.
+ * @param rawStopReason - the provider's terminal stream reason, when available.
+ * @returns the harness failure code.
+ */
+function classifyPiAiError(message: string, status?: number, rawStopReason?: string): BuiltinLlmFailureCode {
+  // Checked before status codes: a stream id (`stream ID 401;`) or stated
+  // Codex reset (`~401 min`) can read like an HTTP status, and pi-ai rewrites
+  // every Codex 429 into the usage-limit sentence.
+  if (status === undefined && isHttp2StreamReset(message)) return 'TRANSPORT'
+  if (CODEX_USAGE_LIMIT.test(message)) return QUOTA_EXCEEDED_CODE
+  // Not every protocol leads its text with the status: `openai-responses`
+  // renders `<provider> API error (<status>): <body>` and Gemini renders the
+  // JSON body alone, so a reported status replaces the scan of quoted bodies.
+  const statusSource = status === undefined ? LEADING_HTTP_STATUS.exec(message)?.[0] ?? message : String(status)
+  if (/\b(?:401|403)\b/.test(statusSource)) return 'AUTH'
+  if (isQuotaExceededError(message)) return QUOTA_EXCEEDED_CODE
+  if (/\b429\b/.test(statusSource) || /rate.?limit/i.test(message)) return 'RATE_LIMIT'
+  // A rejected request body (gateway or provider size cap): resending the
+  // same request cannot succeed, so it is invalid, not transient.
+  if (/\b413\b/.test(statusSource) || /failed to buffer the request body:\s*length limit exceeded|payload too large|request body too large/i.test(message)) return 'INVALID_REQUEST'
+  if (/\b400\b/.test(statusSource) || /invalid.?request/i.test(message)) return 'INVALID_REQUEST'
+  if (/\b5\d\d\b/.test(statusSource)) return 'SERVER'
+  if (status === 408) return 'TIMEOUT'
+  // An overload reported in-stream without an HTTP status: codex-lb's
+  // `server_is_overloaded` failed response, Anthropic's `overloaded_error` SSE
+  // error, and the OpenAI overload sentence. Unknown failures stay unclassified.
+  if (
+    status === undefined
+    && /\b(?:servers? (?:are|is) (?:currently )?overloaded|overloaded_error|server_is_overloaded)\b/i.test(message)
+  ) {
+    return 'SERVER'
+  }
+  // pi-ai renders this gateway wording with or without its error code, depending on the stream event that carried it.
+  if (status === undefined && /upstream.?sse.?stream.?failed/i.test(message)) return 'TRANSPORT'
+  // Gemini ends a generation with this stop for a transient failure on its side, which pi-ai
+  // retries. `MALFORMED_FUNCTION_CALL` reports invalid model output and keeps `PI_AI_ERROR`.
+  if (status === undefined && rawStopReason === 'MALFORMED_RESPONSE') return 'SERVER'
+  // pi-ai gives the same Gemini stop this wording when OpenRouter relays it as a completed turn without visible output.
+  if (status === undefined && /returned an empty response/i.test(message)) return EMPTY_RESPONSE_CODE
+  if (status === undefined && /^Throttling error:/i.test(message)) return 'RATE_LIMIT'
+  return transportCode(message) ?? 'PI_AI_ERROR'
 }
 
 /** HTTP facts of the last response one pi-ai request received, observed through its `fetch`. */
@@ -121,6 +157,43 @@ export interface ObservedProviderResponse {
   readonly status: number
   /** Positive provider-requested retry delay in milliseconds, resolved when the response arrived. */
   readonly retryAfterMs?: number
+}
+
+/** Either pi-ai's reported response (with headers) or a pre-parsed fetch observation. */
+export type ReportedProviderResponse = ProviderResponse | ObservedProviderResponse
+
+/**
+ * The error response that failed the call, when the last reported response is one.
+ *
+ * pi-ai reports a response before it may send the request again inside the same
+ * call (the Anthropic thread and strict-tool fallbacks). A resend that then
+ * fails without any response leaves the earlier status as the last one
+ * reported, so a transport or timeout wording that does not name that status
+ * is read as the later failure.
+ * @param message - pi-ai's rendered error text.
+ * @param response - the last response pi-ai reported for the call.
+ * @returns the response to classify by, or `undefined` to classify by text.
+ */
+function failedResponse<T extends ReportedProviderResponse>(message: string, response: T | undefined): T | undefined {
+  if (response === undefined || !(response.status >= 400)) return undefined
+  if (transportCode(message) !== undefined && !new RegExp(`\\b${String(response.status)}\\b`).test(message)) return undefined
+  return response
+}
+
+/**
+ * Read the provider-requested retry delay the way pi-ai's own retry does:
+ * `retry-after-ms` in milliseconds, then `retry-after` in seconds or as an HTTP date.
+ * @param headers - response headers with lowercase names.
+ * @returns a positive finite delay in milliseconds, when the response names one.
+ */
+function retryAfterMs(headers: Readonly<Record<string, string>>): number | undefined {
+  const milliseconds = Number.parseFloat(headers['retry-after-ms'] ?? '')
+  if (Number.isFinite(milliseconds)) return milliseconds > 0 ? milliseconds : undefined
+  const retryAfter = headers['retry-after']
+  if (retryAfter === undefined) return undefined
+  const seconds = Number.parseFloat(retryAfter)
+  const delay = Number.isNaN(seconds) ? Date.parse(retryAfter) - Date.now() : seconds * 1000
+  return Number.isFinite(delay) && delay > 0 ? delay : undefined
 }
 
 function positiveDelay(value: number): number | undefined {
@@ -146,13 +219,6 @@ export function parseRetryAfterMs(headers: Headers, nowMs: number): number | und
   return Number.isNaN(seconds) ? positiveDelay(Date.parse(retryAfter) - nowMs) : positiveDelay(seconds * 1000)
 }
 
-/** Failure codes an HTTP status determines when pi-ai's flattened error text is unrecognized. */
-function statusFailureCode(status: number): BuiltinLlmFailureCode | undefined {
-  if (status === 408) return 'TIMEOUT'
-  if (status === 429) return 'RATE_LIMIT'
-  return status >= 500 ? 'SERVER' : undefined
-}
-
 /** The reset delay pi-ai's Codex usage-limit sentence states, in milliseconds. */
 function codexUsageLimitResetMs(text: string): number | undefined {
   if (!CODEX_USAGE_LIMIT.test(text)) return undefined
@@ -161,20 +227,39 @@ function codexUsageLimitResetMs(text: string): number | undefined {
 }
 
 /**
- * Classify pi-ai error text, then add the failed HTTP response's status and
- * requested delay. Text classification wins; the status decides only text the
- * classifier leaves as `PI_AI_ERROR`, such as a provider's reworded 503 body.
+ * The HTTP facts of a failure, taken from the last response pi-ai reported.
+ * A successful response whose stream then failed contributes its request
+ * identifier only; an error response contributes its status and retry delay too.
  * A response header's delay wins over the reset a Codex usage-limit sentence states.
+ * @param message - pi-ai's rendered error text.
+ * @param response - the last response pi-ai reported for the call.
+ * @returns the `LlmFailure` fields the response supports.
  */
-function errorFailure(text: string, response: ObservedProviderResponse | undefined): LlmFailure {
-  const classified = classifyPiAiError(text)
-  const failed = response !== undefined && response.status >= 400 ? response : undefined
-  const retryAfterMs = failed?.retryAfterMs ?? codexUsageLimitResetMs(text)
+function responseFacts(
+  message: string,
+  response: ReportedProviderResponse | undefined,
+): Pick<LlmFailure, 'status' | 'providerRetryAfterMs' | 'requestId'> {
+  const codexReset = codexUsageLimitResetMs(message)
+  const failed = failedResponse(message, response)
+  // An error response the text contradicts belongs to an earlier request of this call.
+  if (response === undefined || (failed === undefined && response.status >= 400)) {
+    return codexReset === undefined ? {} : { providerRetryAfterMs: codexReset }
+  }
+  let requestId: string | undefined
+  let headerDelay: number | undefined
+  if ('headers' in response) {
+    const headers = Object.fromEntries(Object.entries(response.headers).map(([name, value]) => [name.toLowerCase(), value]))
+    // Anthropic names the request `request-id`, OpenAI-compatible endpoints `x-request-id`, Bedrock `x-amzn-requestid`.
+    requestId = headers['request-id'] ?? headers['x-request-id'] ?? headers['x-amzn-requestid']
+    headerDelay = failed === undefined ? undefined : retryAfterMs(headers)
+  } else {
+    headerDelay = failed === undefined ? undefined : response.retryAfterMs
+  }
+  const delay = headerDelay ?? codexReset
   return {
-    message: text,
-    code: failed !== undefined && classified === 'PI_AI_ERROR' ? statusFailureCode(failed.status) ?? classified : classified,
     ...failed === undefined ? {} : { status: failed.status },
-    ...retryAfterMs === undefined ? {} : { providerRetryAfterMs: retryAfterMs },
+    ...delay === undefined ? {} : { providerRetryAfterMs: delay },
+    ...requestId === undefined || requestId.length === 0 ? {} : { requestId: brandString<ProviderRequestId>(requestId) },
   }
 }
 
@@ -182,7 +267,9 @@ function errorFailure(text: string, response: ObservedProviderResponse | undefin
  * Map a terminal pi-ai event to the harness finish reason.
  * @param message - the assistant message carried by the `done` or `error` event.
  * @param contextWindow - resolved catalog capacity for usage-based overflow detection.
- * @param response - the last HTTP response the request received, when its transport exposed one.
+ * @param response - the last HTTP response pi-ai reported for the call. An error
+ *   response supplies the status the failure is classified by, with its retry
+ *   delay and request identifier; without one the error text is classified.
  * @returns the mapped harness reason. Recognized error text, `stop` usage above
  *   `contextWindow`, and zero-output `length` usage that fills the window map
  *   to `CONTEXT_WINDOW_EXCEEDED`; a `stop` with no content blocks maps to an
@@ -191,14 +278,14 @@ function errorFailure(text: string, response: ObservedProviderResponse | undefin
  *   `SERVER`, and pi-ai's Codex usage-limit sentence maps to non-retryable
  *   `QUOTA` whatever the status, carrying its stated reset as
  *   `providerRetryAfterMs` when no response header named a delay. An error
- *   after a failed HTTP `response` carries its `status` and
- *   `providerRetryAfterMs`, and unrecognized text after a 408, 429, or 5xx maps
+ *   after a failed HTTP `response` carries its `status`, `providerRetryAfterMs`,
+ *   and `requestId`, and unrecognized text after a 408, 429, or 5xx maps
  *   to `TIMEOUT`, `RATE_LIMIT`, or `SERVER`; other unclassified errors remain `PI_AI_ERROR`.
  */
 export function mapStopReason(
   message: AssistantMessage,
   contextWindow?: number,
-  response?: ObservedProviderResponse,
+  response?: ReportedProviderResponse,
 ): FinishReason {
   const piAiOverflow = isContextOverflow(message, contextWindow)
   const harnessOverflow = message.stopReason === 'error'
@@ -213,6 +300,7 @@ export function mapStopReason(
         message: message.errorMessage ?? `pi-ai detected context overflow for model "${message.model}" at resolved context`
           + ` window ${contextWindow} tokens (input ${message.usage.input}, cache-read ${message.usage.cacheRead})`,
         code: CONTEXT_WINDOW_EXCEEDED_CODE,
+        ...message.errorMessage === undefined ? {} : responseFacts(message.errorMessage, response),
       },
     }
   }
@@ -245,8 +333,17 @@ export function mapStopReason(
       kind: 'aborted',
       failure: { message: message.errorMessage ?? 'pi-ai stream aborted', code: 'ABORTED' satisfies BuiltinLlmFailureCode },
     }
-    case 'error':
-      return { kind: 'error', failure: errorFailure(message.errorMessage ?? 'pi-ai stream error', response) }
+    case 'error': {
+      const text = message.errorMessage ?? 'pi-ai stream error'
+      return {
+        kind: 'error',
+        failure: {
+          message: text,
+          code: classifyPiAiError(text, failedResponse(text, response)?.status, message.rawStopReason),
+          ...responseFacts(text, response),
+        },
+      }
+    }
   }
 }
 
@@ -260,7 +357,8 @@ export function mapStopReason(
  *   in-band terminal error an aborted finish.
  * @param requestedModel - request model identity recorded for durable replay.
  * @param prefixDigest - request-context digest recorded for durable replay.
- * @param lastResponse - reads the last HTTP response of this request when the terminal event arrives.
+ * @param lastResponse - reads the last HTTP response pi-ai reported for this
+ *   call when the stream ends in an error; see {@link mapStopReason}.
  * @returns the harness chunks, ending with `usage` then `finish`; throws
  *   `LlmError` (`STREAM_CLOSED`) if the source ends without a terminal event, or
  *   `INVALID_TOOL_ARGUMENTS` when completed tool arguments are invalid. Length-limited
@@ -272,7 +370,7 @@ export async function* toStreamChunks(
   callerSignal?: AbortSignal,
   requestedModel?: string,
   prefixDigest?: string,
-  lastResponse?: () => ObservedProviderResponse | undefined,
+  lastResponse?: () => ReportedProviderResponse | undefined,
 ): AsyncGenerator<StreamChunk> {
   // pi-ai contentIndex ↔ our block index map 1:1 (both count blocks from 0
   // in stream order), but we track ids per index for tool calls.

@@ -4,7 +4,9 @@
  */
 
 import { describe, expect, it } from 'vitest'
-import { Session, SESSION_FORMAT_VERSION, type SessionId } from '@deepseek-ai/dsh-session'
+import { Context } from '@deepseek-ai/cordis'
+import { createUnpublishedSession, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { SESSION_FORMAT_VERSION, type SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import {
   SessionAlreadyExistsError,
@@ -253,17 +255,23 @@ describe('materializeAppendBatch', () => {
     }
   })
 
-  it('reuses deeply frozen verified Session events inside a detached batch array', () => {
-    const session = Session.create(brandString<SessionId>('verified-batch'))
-    const event = session.append('turn/start', { turn: 1 })
-    const original = [event]
-    const batch = materializeAppendBatch(original)
+  it('reuses deeply frozen verified Session events inside a detached batch array', async () => {
+    const ctx = new Context()
+    try {
+      await ctx.plugin(MemorySessionDataService)
+      const session = await createUnpublishedSession(ctx, { id: brandString<SessionId>('verified-batch') })
+      const event = session.append('turn/start', { turn: 1 })
+      const original = [event]
+      const batch = materializeAppendBatch(original)
 
-    expect(batch).not.toBe(original)
-    expect(batch).toHaveLength(1)
-    expect(batch[0]).toBe(event)
-    expect(Object.isFrozen(batch[0])).toBe(true)
-    expect(Object.isFrozen(batch[0]!.data)).toBe(true)
+      expect(batch).not.toBe(original)
+      expect(batch).toHaveLength(1)
+      expect(batch[0]).toBe(event)
+      expect(Object.isFrozen(batch[0])).toBe(true)
+      expect(Object.isFrozen(batch[0]!.data)).toBe(true)
+    } finally {
+      await ctx.fiber.dispose()
+    }
   })
 })
 

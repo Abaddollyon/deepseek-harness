@@ -80,6 +80,7 @@ export function createToolSearchTool(options: ToolSearchOptions): ToolDefinition
       },
     },
     isConcurrencySafe: () => true,
+    environment: 'independent',
     execute(args, exec: ToolRunContext): Promise<ToolSearchOutput> {
       if ((args.names === undefined || args.names.length === 0) && (args.query === undefined || args.query.trim().length === 0)) {
         return Promise.reject(new Error('tool_search needs `names` or a non-empty `query`'))

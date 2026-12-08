@@ -1,0 +1,136 @@
+diff --git a/dist/api/anthropic-messages.d.ts b/dist/api/anthropic-messages.d.ts
+index c79e885..87c48aa 100644
+--- a/dist/api/anthropic-messages.d.ts
++++ b/dist/api/anthropic-messages.d.ts
+@@ -65,6 +65,14 @@ export interface AnthropicOptions extends StreamOptions {
+      * `AnthropicVertex` that shares the same messaging API.
+      */
+     client?: Anthropic;
++    /**
++     * Request format. "claude-code" applies the Claude Code identity headers, beta
++     * features, system preamble, and tool-name mapping that an OAuth token selects,
++     * whatever credential the request carries, and accepts a request with no
++     * credential for a proxy that authenticates upstream itself.
++     * Default: "provider" (the credential selects the format).
++     */
++    requestMode?: "provider" | "claude-code";
+ }
+ export declare const stream: StreamFunction<"anthropic-messages", AnthropicOptions>;
+ export declare const streamSimple: StreamFunction<"anthropic-messages", SimpleStreamOptions>;
+diff --git a/dist/api/anthropic-messages.js b/dist/api/anthropic-messages.js
+index e54a4db..c4e1e0f 100644
+--- a/dist/api/anthropic-messages.js
++++ b/dist/api/anthropic-messages.js
+@@ -353,7 +353,10 @@ function hasRequestAuth(apiKey, headers) {
+         hasHeader(headers, "x-api-key") ||
+         hasHeader(headers, "cf-aig-authorization"));
+ }
+-function assertRequestAuth(provider, apiKey, headers) {
++function assertRequestAuth(provider, apiKey, headers, requestMode) {
++    // Claude Code request mode may be keyless: a proxy authenticates upstream itself.
++    if (requestMode === "claude-code")
++        return;
+     if (!hasRequestAuth(apiKey, headers))
+         throw new Error(`No API key for provider: ${provider}`);
+ }
+@@ -501,7 +504,7 @@ export const stream = (model, context, options) => {
+                 const apiKey = options?.apiKey;
+                 const federation = getAnthropicFederation(model, apiKey, options?.headers, options?.env);
+                 if (!federation)
+-                    assertRequestAuth(model.provider, apiKey, options?.headers);
++                    assertRequestAuth(model.provider, apiKey, options?.headers, options?.requestMode);
+                 let copilotDynamicHeaders;
+                 if (model.provider === "github-copilot") {
+                     const hasImages = hasCopilotVisionInput(normalizedContext.messages);
+@@ -510,7 +513,7 @@ export const stream = (model, context, options) => {
+                         hasImages,
+                     });
+                 }
+-                const created = createClient(model, apiKey, options?.headers, options?.fetch, copilotDynamicHeaders, cacheSessionId, federation, options?.identity);
++                const created = createClient(model, apiKey, options?.headers, options?.fetch, copilotDynamicHeaders, cacheSessionId, federation, options?.identity, options?.requestMode);
+                 client = created.client;
+                 isOAuth = created.isOAuthToken;
+             }
+@@ -838,11 +841,12 @@ function mapThinkingLevelToEffort(model, level) {
+ }
+ export const streamSimple = (model, context, options) => {
+     if (!getAnthropicFederation(model, options?.apiKey, options?.headers, options?.env)) {
+-        assertRequestAuth(model.provider, options?.apiKey, options?.headers);
++        assertRequestAuth(model.provider, options?.apiKey, options?.headers, options?.requestMode);
+     }
+     const base = {
+         ...buildBaseOptions(model, context, options, options?.apiKey),
+         toolChoice: options?.toolChoice,
++        requestMode: options?.requestMode,
+     };
+     if (!options?.reasoning) {
+         return stream(model, context, {
+@@ -874,7 +878,7 @@ export const streamSimple = (model, context, options) => {
+ function isOAuthToken(apiKey) {
+     return apiKey.includes("sk-ant-oat");
+ }
+-function createClient(model, apiKey, optionsHeaders, fetch, dynamicHeaders, sessionId, federation, identity) {
++function createClient(model, apiKey, optionsHeaders, fetch, dynamicHeaders, sessionId, federation, identity, requestMode) {
+     // Copilot: Bearer auth.
+     if (model.provider === "github-copilot") {
+         const client = new PiAnthropic({
+@@ -891,10 +895,14 @@ function createClient(model, apiKey, optionsHeaders, fetch, dynamicHeaders, sess
+         return { client, isOAuthToken: false };
+     }
+     // OAuth: Bearer auth, Claude Code identity headers instead of the client identity.
+-    if (apiKey && isOAuthToken(apiKey)) {
++    // Claude Code request mode selects the same format for any other key (sent as X-Api-Key) or for none.
++    const oauthToken = Boolean(apiKey) && isOAuthToken(apiKey);
++    if (oauthToken || requestMode === "claude-code") {
+         const client = new PiAnthropic({
+-            apiKey: null,
+-            authToken: apiKey,
++            apiKey: oauthToken ? null : apiKey ?? null,
++            // A keyless request passes an empty token so the SDK resolves no ambient
++            // credential; the null headers below omit both auth headers.
++            authToken: oauthToken ? apiKey : apiKey ? null : "",
+             baseURL: model.baseUrl,
+             dangerouslyAllowBrowser: true,
+             fetch,
+@@ -903,6 +911,7 @@ function createClient(model, apiKey, optionsHeaders, fetch, dynamicHeaders, sess
+                 "anthropic-dangerous-direct-browser-access": "true",
+                 "user-agent": `claude-cli/${claudeCodeVersion}`,
+                 "x-app": "cli",
++                ...(apiKey ? {} : { "x-api-key": null, authorization: null }),
+             }, model.headers, optionsHeaders),
+         });
+         return { client, isOAuthToken: true };
+diff --git a/dist/api/openai-completions.js b/dist/api/openai-completions.js
+index 433aa30..f79885f 100644
+--- a/dist/api/openai-completions.js
++++ b/dist/api/openai-completions.js
+@@ -387,6 +387,11 @@ export const stream = (model, context, options) => {
+                             if (!block.name && name) {
+                                 block.name = name;
+                             }
++                            // Gemini OpenAI-compatible endpoints require this signature on replay.
++                            const geminiThoughtSignature = toolCall.extra_content?.google?.thought_signature;
++                            if (typeof geminiThoughtSignature === "string" && geminiThoughtSignature.length > 0) {
++                                block.thoughtSignature = geminiThoughtSignature;
++                            }
+                             let delta = "";
+                             const input = state.input;
+                             if (toolCall.function?.arguments && input.kind === "json") {
+@@ -966,6 +971,9 @@ export function convertMessages(model, context, compat, options) {
+                             },
+                         };
+                     }
++                    const geminiThoughtSignature = tc.thoughtSignature && !decodeLegacyToolCallReasoningDetail(tc.thoughtSignature)
++                        ? tc.thoughtSignature
++                        : undefined;
+                     return {
+                         id: tc.id,
+                         type: "function",
+@@ -973,6 +981,7 @@ export function convertMessages(model, context, compat, options) {
+                             name: tc.name,
+                             arguments: JSON.stringify(tc.arguments),
+                         },
++                        ...(geminiThoughtSignature && { extra_content: { google: { thought_signature: geminiThoughtSignature } } }),
+                     };
+                 });
+             }

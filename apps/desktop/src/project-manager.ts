@@ -25,13 +25,14 @@ import { resolveRuntimeDesktopEdition, type DesktopRuntimeEdition } from './edit
 import type { DesktopPaths } from './paths.ts'
 import type { DesktopRelease } from './release.ts'
 import { readDesktopRuntime } from './runtime-tree.ts'
-import { initProfile, removeLinkProjections, sanitizeProfile } from '@deepseek-ai/dsh-app-boot'
+import { initProfile, readProfileManifest, writeProfileBundles, removeLinkProjections, sanitizeProfile } from '@deepseek-ai/dsh-app-boot'
 import { PROFILE_TEMPLATES, type ProfileTemplate } from '@deepseek-ai/dsh-official-bundles'
 
 const PROJECT_NAME = '@deepseek-ai/dsh-desktop-runtime'
 const DSH_PACKAGE = '@deepseek-ai/dsh'
 const CORE_BUILD_PACKAGE = '@deepseek-ai/dsh-subprocess-local'
 const WEB_PROFILE = PROFILE_TEMPLATES.web as ProfileTemplate
+const DESKTOP_BUNDLES = [...WEB_PROFILE.bundles, DESKTOP_HOST_PACKAGE]
 const WORKSPACE_SETTINGS = 'nodeLinker: hoisted\nautoInstallPeers: false\n'
 function writeJson(path: string, value: unknown): void {
   writeFileSync(path, `${JSON.stringify(value, undefined, 2)}\n`, { mode: 0o600 })
@@ -81,7 +82,7 @@ export class DesktopProjectManager {
    */
   async disableAllPlugins(): Promise<string | undefined> {
     const edition = this.resolveEdition()
-    return this.withLock(() => sanitizeProfile('dsh', this.paths.profile, edition?.profileBundles ?? WEB_PROFILE.bundles))
+    return this.withLock(() => sanitizeProfile('dsh', this.paths.profile, edition?.profileBundles ?? DESKTOP_BUNDLES))
   }
 
   /**
@@ -146,7 +147,7 @@ export function createRuntimeProjectMetadata(projectDir: string, release: Deskto
     private: true,
     version: '0.0.0',
     dependencies: desktopCorePackageOverrides(packageSet),
-    dsh: { profile: { bundles: [...WEB_PROFILE.bundles] } },
+    dsh: { profile: { bundles: [...DESKTOP_BUNDLES] } },
   }
   writeJson(join(projectDir, 'package.json'), manifest)
   writeFileSync(
@@ -171,7 +172,7 @@ export function createDevelopmentProjectMetadata(projectDir: string, release: De
       [DSH_PACKAGE]: release.version,
       [DESKTOP_HOST_PACKAGE]: release.version,
     },
-    dsh: { profile: { bundles: [...WEB_PROFILE.bundles] } },
+    dsh: { profile: { bundles: [...DESKTOP_BUNDLES] } },
   }
   writeJson(join(projectDir, 'package.json'), manifest)
   writeFileSync(join(projectDir, 'pnpm-workspace.yaml'), workspaceFile(), { mode: 0o600 })
@@ -223,7 +224,14 @@ function syncEditionManagedSkills(projectDir: string, sourceDir: string): void {
  */
 export function createPluginProfile(projectDir: string, edition?: DesktopRuntimeEdition): void {
   if (edition === undefined) {
-    initProfile(projectDir, WEB_PROFILE.bundles)
+    initProfile(projectDir, DESKTOP_BUNDLES)
+    const manifest = readProfileManifest('dsh', projectDir)
+    const bundles = manifest.dsh?.profile?.bundles ?? []
+    if (bundles.includes(DESKTOP_HOST_PACKAGE)) return
+    const hostIndex = bundles.findLastIndex(name => WEB_PROFILE.bundles.includes(name)) + 1
+    writeProfileBundles(projectDir, manifest, [
+      ...bundles.slice(0, hostIndex), DESKTOP_HOST_PACKAGE, ...bundles.slice(hostIndex),
+    ])
     return
   }
   const manifestPath = join(projectDir, 'package.json')

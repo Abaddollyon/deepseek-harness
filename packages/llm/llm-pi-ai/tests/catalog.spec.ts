@@ -695,7 +695,7 @@ describe('per-model reasoning efforts', () => {
     // defaulting, which is asymmetric: an absent key means "supported" for the
     // five base levels but "unsupported" for xhigh/max. A profile author
     // should not need to know that. Declared `off` with no value stays absent
-    // from the map — supported, send nothing.
+    // from the map — supported, dispatched the protocol's own way.
     expect(model.thinkingLevelMap).toEqual({
       minimal: null,
       medium: null,
@@ -899,7 +899,7 @@ describe('compat switches', () => {
   it('rejects a model-level switch on a protocol that has no such field, naming what it offers', () => {
     expect(() => resolveProfiles({
       anthropic: {
-        models: [{ id: 'claude-sonnet-4-5', compat: { thinkingFormat: 'openai' } }],
+        models: [{ id: 'claude-sonnet-4-6', compat: { thinkingFormat: 'openai' } }],
       },
     })).toThrow(/its api is "anthropic-messages", which does not take it.*exists on openai-completions/s)
   })
@@ -1172,6 +1172,28 @@ describe('compat switches', () => {
     }, 'openai-codex')
     const model = models.get('gpt-6.1-sol')!
     expect(model.compat).toMatchObject({ supportsAdditionalTools: false, supportsToolSearch: false })
+  })
+
+  it('drops the catalog entry’s compat when the route repoints its api without setting compat', () => {
+    // openai-codex catalog models carry openai-codex-responses compat
+    // (supportsAdditionalTools, supportsMidConvoSystemMessages, etc.). When a
+    // proxy route repoints them to openai-responses with no compat block, that
+    // other protocol's compat must not leak through `...base`.
+    const catalog = getBuiltinModels('openai-codex') as readonly Model<Api>[]
+    const codexModel = catalog.find(model => model.api === 'openai-codex-responses' && model.compat !== undefined)
+    if (codexModel === undefined) throw new Error('openai-codex ships no model with compat')
+
+    const models = modelsOf({
+      'openai-codex': {
+        api: 'openai-responses',
+        baseURL: 'https://pool.example.test/v1',
+        models: [{ id: codexModel.id }],
+      },
+    }, 'openai-codex')
+
+    const resolved = models.get(codexModel.id)
+    expect(resolved?.api).toBe('openai-responses')
+    expect(resolved).not.toHaveProperty('compat')
   })
 })
 

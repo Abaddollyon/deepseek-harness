@@ -11,7 +11,7 @@
  * Workspace on another execution host (an Agent preset with its own
  * filesystem) is added by typing its path on that host.
  */
-import type { ReactElement, ReactNode, RefObject } from 'react'
+import type { ChangeEvent, KeyboardEvent, ReactElement, ReactNode, RefObject } from 'react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Button, IconFolderCloseRegular, IconPlusOutlineRegular, Input, Menu, Modal, type MenuEntry,
@@ -199,10 +199,10 @@ export function WorkspacePickFlow({
   // choice that does not exist, so the anchor gesture shows nothing at all.
   const menuIsEmpty = !pinAdd && addEntries.length === 0 && noWorkspaceEntries.length === 0
 
-  const closeModal = (): void => {
+  const closeModal = useCallback((): void => {
     setErrorOpen(false)
     setModalError(null)
-  }
+  }, [])
 
   /** Adopt a picked directory; failures land in the folder-error dialog (Choose again reopens the flow). */
   const adoptDirectory = (path: string): Promise<void> =>
@@ -255,13 +255,13 @@ export function WorkspacePickFlow({
     },
   }
 
-  const closeRemote = (): void => {
+  const closeRemote = useCallback((): void => {
     if (remoteBusy) return
     setRemoteWorld(undefined)
-  }
+  }, [remoteBusy])
 
   /** Adopt a typed path on the chosen host; failures stay in the dialog for correction. */
-  const adoptRemote = (): void => {
+  const adoptRemote = useCallback((): void => {
     if (remoteWorld === undefined || remoteBusy) return
     setRemoteBusy(true)
     setRemoteError(null)
@@ -272,9 +272,16 @@ export function WorkspacePickFlow({
     }).catch((reason: unknown) => {
       setRemoteError(reason instanceof Error ? reason.message : String(reason))
     }).finally(() => { setRemoteBusy(false) })
-  }
+  }, [createWorkspace, onPick, remoteBusy, remotePath, remoteWorld])
 
-  const handleSelect = (id: string): void => {
+  const handleRemotePathChange = useCallback((event: ChangeEvent<HTMLInputElement>): void => {
+    setRemotePath(event.target.value)
+  }, [])
+  const handleRemotePathKeyDown = useCallback((event: KeyboardEvent<HTMLInputElement>): void => {
+    if (event.key === 'Enter' && remotePath.trim() !== '') adoptRemote()
+  }, [adoptRemote, remotePath])
+
+  const handleSelect = useCallback((id: string): void => {
     if (id === NO_WORKSPACE) {
       onClose()
       onChooseNoWorkspace?.()
@@ -292,7 +299,7 @@ export function WorkspacePickFlow({
       return
     }
     onPick(id as WorkspaceId)
-  }
+  }, [onChooseNoWorkspace, onClose, onPick, openDirectoryFlow, worlds])
 
   return (
     <>
@@ -337,8 +344,8 @@ export function WorkspacePickFlow({
           placeholder={t('remoteWorkspace.placeholder')}
           value={remotePath}
           disabled={remoteBusy}
-          onChange={(event) => { setRemotePath(event.target.value) }}
-          onKeyDown={(event) => { if (event.key === 'Enter' && remotePath.trim() !== '') adoptRemote() }}
+          onChange={handleRemotePathChange}
+          onKeyDown={handleRemotePathKeyDown}
         />
         {remoteError !== null && <div className={css.modalError} role="alert">{remoteError}</div>}
       </Modal>
@@ -371,13 +378,14 @@ type PickerSurfaceProps = Pick<
   't' | 'open' | 'anchorRef' | 'useWorkspaces' | 'createWorkspace' | 'listWorlds' | 'useDirectoryFlow' | 'selectedId' | 'onPick' | 'onClose'
 > & Pick<WorkspacePickerProps, 'allowNoWorkspace' | 'onChooseNoWorkspace' | 'createLooseSession'>
 
-function surfaceFlow(
-  {
-    t, open, anchorRef, useWorkspaces, createWorkspace, listWorlds, useDirectoryFlow, selectedId, onPick,
-    allowNoWorkspace = false, onChooseNoWorkspace, onClose, createLooseSession,
-  }: PickerSurfaceProps,
-  renderDirectoryFlow: WorkspacePickFlowProps['renderDirectoryFlow'],
-): ReactElement {
+function SurfaceFlow({
+  t, open, anchorRef, useWorkspaces, createWorkspace, listWorlds, useDirectoryFlow, selectedId, onPick,
+  allowNoWorkspace = false, onChooseNoWorkspace, onClose, createLooseSession, renderDirectoryFlow,
+}: PickerSurfaceProps & { renderDirectoryFlow: WorkspacePickFlowProps['renderDirectoryFlow'] }): ReactElement {
+  const chooseNoWorkspace = useCallback((): void => {
+    onChooseNoWorkspace?.()
+    createLooseSession()
+  }, [createLooseSession, onChooseNoWorkspace])
   return (
     <WorkspacePickFlow
       t={t}
@@ -390,12 +398,7 @@ function surfaceFlow(
       renderDirectoryFlow={renderDirectoryFlow}
       selectedId={selectedId}
       onPick={onPick}
-      onChooseNoWorkspace={allowNoWorkspace
-        ? () => {
-          onChooseNoWorkspace?.()
-          createLooseSession()
-        }
-        : undefined}
+      onChooseNoWorkspace={allowNoWorkspace ? chooseNoWorkspace : undefined}
       onClose={onClose}
     />
   )
@@ -409,7 +412,11 @@ function surfaceFlow(
  */
 export function WorkspacePicker(props: WorkspacePickerProps) {
   const { renderSlot } = props
-  return surfaceFlow(props, owner => renderSlot('conversation.hero.workspace.directoryFlow', owner))
+  const renderDirectoryFlow = useCallback(
+    (owner: DirectoryFlowOwnerProps) => renderSlot('conversation.hero.workspace.directoryFlow', owner),
+    [renderSlot],
+  )
+  return <SurfaceFlow {...props} renderDirectoryFlow={renderDirectoryFlow} />
 }
 
 /**
@@ -420,5 +427,9 @@ export function WorkspacePicker(props: WorkspacePickerProps) {
  */
 export function WorkspacePickerFactory(props: WorkspacePickerFactoryProps) {
   const { renderSlot } = props
-  return surfaceFlow(props, owner => renderSlot('workspace.picker.directoryFlow', owner))
+  const renderDirectoryFlow = useCallback(
+    (owner: DirectoryFlowOwnerProps) => renderSlot('workspace.picker.directoryFlow', owner),
+    [renderSlot],
+  )
+  return <SurfaceFlow {...props} renderDirectoryFlow={renderDirectoryFlow} />
 }

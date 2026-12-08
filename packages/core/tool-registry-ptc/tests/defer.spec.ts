@@ -17,9 +17,9 @@ import { TOOL_SEARCH_NAME, ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
 import type { ToolDeferConfig, ToolExecutionResult } from '@deepseek-ai/dsh-tools'
 import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import { executeModelToolFixture } from '@deepseek-ai/dsh-tool-testkit'
-import { provideWorkingDirectoryFixture } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createUnpublishedSession, MemorySessionDataService, provideWorkingDirectoryFixture } from '@deepseek-ai/dsh-agent-loop-testkit'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import * as PtcToolRegistry from '../src/index.ts'
 import { renderToolDeclarations } from '../src/ts-types.ts'
 import type { ToolSdkSchema } from '../src/ts-types.ts'
@@ -59,6 +59,7 @@ function register(ctx: Context, name: string): void {
 
 async function setup(mode: 'native' | 'ptc', defer?: ToolDeferConfig) {
   const ctx = new Context()
+  await ctx.plugin(MemorySessionDataService)
   provideWorkingDirectoryFixture(ctx)
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt, {})
@@ -70,13 +71,14 @@ async function setup(mode: 'native' | 'ptc', defer?: ToolDeferConfig) {
   return { ctx, runtime: ctx.ptcRuntime as FakeRuntime }
 }
 
-function stepAgent(ctx: Context, id = 'step-agent'): Agent {
-  const session = Session.create(SessionId(id))
-  return { ctx, id: session.id, session } as Agent
+async function stepAgent(ctx: Context, id = 'step-agent'): Promise<Agent> {
+  const session = await createUnpublishedSession(ctx, { id: SessionId(id) })
+  return { ctx, id: session.id, session } as unknown as Agent
 }
 
-async function sdkOf(ctx: Context, scope: Agent = stepAgent(ctx)): Promise<string> {
-  const assembly = await ctx.systemPrompt.assemble({ scope, toolStep: ToolStep.capture(ctx.tools, scope) })
+async function sdkOf(ctx: Context, scope?: Agent): Promise<string> {
+  const resolvedScope = scope ?? await stepAgent(ctx)
+  const assembly = await ctx.systemPrompt.assemble({ scope: resolvedScope, toolStep: ToolStep.capture(ctx.tools, resolvedScope) })
   return assembly.sections.find(section => section.name === 'tools:sdk')?.text ?? ''
 }
 
@@ -201,7 +203,7 @@ describe('deferral under the PTC executor', () => {
 
   it('pins tool_search candidates inside a program to the model step\'s bindings', async () => {
     const { ctx, runtime } = await setup('ptc', { include: ['gbrain_*', 'mcp__*'] })
-    const agent = stepAgent(ctx, 'pinned-defer')
+    const agent = await stepAgent(ctx, 'pinned-defer')
     const step = ToolStep.capture(ctx.tools, agent)
     const sdk = (await ctx.systemPrompt.assemble({ scope: agent, toolStep: step }))
       .sections.find(section => section.name === 'tools:sdk')?.text ?? ''
@@ -242,8 +244,8 @@ describe('deferral under the PTC executor', () => {
 
   it('keeps a tool activated under native presentation listed by name in the SDK after the scope switches to PTC', async () => {
     const { ctx } = await setup('native', { include: ['gbrain_*', 'mcp__*'] })
-    const session = Session.create(SessionId('switching-agent'))
-    const agent = { id: session.id, session } as Agent
+    const session = await createUnpublishedSession(ctx, { id: SessionId('switching-agent') })
+    const agent = { id: session.id, session } as unknown as Agent
     let scoped!: Context
     await ctx.plugin(Object.assign((inner: Context) => { scoped = createScope(inner, agent).ctx }, { inject: ['tools', 'systemPrompt'] }))
     expect(await wireNames(ctx, agent)).not.toContain('mcp__home__light_on')
@@ -258,8 +260,8 @@ describe('deferral under the PTC executor', () => {
 
   it('shadows the deployment policy per scope', async () => {
     const { ctx } = await setup('ptc', { include: ['gbrain_*'] })
-    const session = Session.create(SessionId('scoped'))
-    const agent = { id: session.id, session } as Agent
+    const session = await createUnpublishedSession(ctx, { id: SessionId('scoped') })
+    const agent = { id: session.id, session } as unknown as Agent
     let scoped!: Context
     await ctx.plugin(Object.assign((inner: Context) => { scoped = createScope(inner, agent).ctx }, { inject: ['tools', 'systemPrompt'] }))
     const dispose = scoped.tools.deferAs({ include: ['bash'] })

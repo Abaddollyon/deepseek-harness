@@ -20,6 +20,7 @@
     { "path": "../../../vendor/cordis" },
     { "path": "../../../vendor/schemastery" },
     { "path": "../../core/session" },
+    { "path": "../../core/session-store" },
     { "path": "../../fs/fs" },
     { "path": "../../host/directory-picker" },
     { "path": "../../preset/agent-preset-registry" },

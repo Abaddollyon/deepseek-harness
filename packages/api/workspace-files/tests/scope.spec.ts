@@ -1,10 +1,12 @@
 import { resolve } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import SessionStore, { SESSION_FORMAT_VERSION, type SessionId, type SessionHeader } from '@deepseek-ai/dsh-session'
+import { SESSION_FORMAT_VERSION, type SessionId, type SessionHeader } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import TypertRegistry from '@deepseek-ai/dsh-typert-registry'
 import { describe, expect, it, vi } from 'vitest'
 import WorkspaceFiles from '../src/index.ts'
 import { brandString } from '@deepseek-ai/dsh-brand'
+import { createLiveSession, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 
 const CAPS = {
   maxBytes: 1024,
@@ -49,10 +51,11 @@ describe('Workspace Files Session scope lookup', () => {
     ctx.provide('sessionPersistence', { stat } as never)
     ctx.provide('sessionProjectionCache', { cachedSnapshot } as never)
     const sessions = await ctx.plugin(SessionStore)
+    await ctx.plugin(MemorySessionDataService)
     const typert = await ctx.plugin(TypertRegistry)
     const workspaceFiles = await ctx.plugin(WorkspaceFiles, CAPS)
     try {
-      const live = ctx.sessions.create(liveId, { meta: { cwd: liveRoot, origin: 'subagent' } })
+      const live = await createLiveSession(ctx, { id: liveId, meta: { cwd: liveRoot, origin: 'subagent' } })
       await expect(ctx.workspaceFiles.scopeOf(liveId)).resolves.toEqual({ sessionId: liveId, workspaceRoot: liveWorktree })
       expect(resolvePolicy).toHaveBeenCalledWith({ session: live })
       await expect(ctx.workspaceFiles.scopeOf(coldId)).resolves.toEqual({ sessionId: coldId, workspaceRoot: coldWorktree })
@@ -88,12 +91,13 @@ describe('Workspace Files Session scope lookup', () => {
     ctx.provide('sandboxPolicy', { workspaceRoot: fallbackRoot, resolve: resolvePolicy } as never)
     ctx.provide('sessionPersistence', { stat } as never)
     const sessions = await ctx.plugin(SessionStore)
+    await ctx.plugin(MemorySessionDataService)
     const typert = await ctx.plugin(TypertRegistry)
     const workspaceFiles = await ctx.plugin(WorkspaceFiles, CAPS)
 
     try {
-      ctx.sessions.create(liveId, { meta: { cwd: liveRoot, origin: 'subagent' } })
-      ctx.sessions.create(liveFallbackId, { meta: { origin: 'subagent' } })
+      await createLiveSession(ctx, { id: liveId, meta: { cwd: liveRoot, origin: 'subagent' } })
+      await createLiveSession(ctx, { id: liveFallbackId, meta: { origin: 'subagent' } })
       expect(ctx.get('agents')).toBeUndefined()
       const lookup = ctx.typert.lookups.get('workspaceFileScope')
       expect(lookup).toMatchObject({
@@ -153,11 +157,12 @@ describe('Workspace Files Session scope lookup', () => {
       }),
     } as never)
     const sessions = await ctx.plugin(SessionStore)
+    const sessionData = await ctx.plugin(MemorySessionDataService)
     const typert = await ctx.plugin(TypertRegistry)
     const workspaceFiles = await ctx.plugin(WorkspaceFiles, CAPS)
     try {
-      for (const id of [switched, local, offline]) ctx.sessions.create(id, { meta: { cwd: root, agentPreset: 'standard' } })
-      ctx.sessions.create(plain, { meta: { cwd: root } })
+      for (const id of [switched, local, offline]) await createLiveSession(ctx, { id, meta: { cwd: root, agentPreset: 'standard' } })
+      await createLiveSession(ctx, { id: plain, meta: { cwd: root } })
       const lookup = ctx.typert.lookups.get('workspaceFileScope')
       if (lookup === undefined) throw new Error('workspaceFileScope lookup did not register')
       await expect(lookup.resolve(switched)).resolves.toEqual({ sessionId: switched, workspaceRoot: root, fs: remoteFs })
@@ -170,6 +175,7 @@ describe('Workspace Files Session scope lookup', () => {
       await expect(lookup.resolve(offline)).rejects.toThrow('agent preset "host-offline" is not available')
     } finally {
       await workspaceFiles.dispose()
+      await sessionData.dispose()
       await sessions.dispose()
       await typert.dispose()
     }

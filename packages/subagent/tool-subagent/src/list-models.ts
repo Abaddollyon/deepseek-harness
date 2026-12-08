@@ -151,6 +151,7 @@ async function listSubagentModels(
 export function registerListSubagentModels(ctx: Context): void {
   ctx.tools.register(defineTool({
     name: 'list_subagent_models',
+    environment: 'independent',
     description:
       'Inspect the routes available for explicit subagent model selection. No arguments: compact `provider/model [efforts]` table '
       + 'when 25 or fewer routes are authorized (otherwise authorized providers). `all: true`: full route table. '
