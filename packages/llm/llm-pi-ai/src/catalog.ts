@@ -1031,13 +1031,20 @@ export function resolveRouteModels(
     // Only a value the profile named is a deployment choice; the catalog's is
     // the model's capability and stays out of request defaults.
     if (entry.maxTokens !== undefined) configuredMaxTokens.set(entry.id, entry.maxTokens)
+    // Drop the catalog entry's compat when the route repoints to a different
+    // wire protocol: `resolveModelCompat` already skips inheritance when
+    // switches are configured, and without this guard an unconfigured route
+    // would still spread `base.compat` through `...base` below.
+    const baseFields = base !== undefined && base.api !== api
+      ? (({ compat: _staleCompat, ...rest }) => rest)(base)
+      : base
     return {
       // The installed entry lays the floor, and the fields below override it.
       // Enumerating instead would silently drop every `Model` field this
       // package does not model — reasoning-level spellings, compatibility
       // quirks, model headers, and whatever a pi-ai upgrade adds next. Spread,
       // never enumerate.
-      ...base,
+      ...baseFields,
       id: entry.id,
       name: entry.name ?? base?.name ?? entry.id,
       api,

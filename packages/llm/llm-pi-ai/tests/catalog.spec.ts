@@ -1161,6 +1161,28 @@ describe('compat switches', () => {
       })).toThrow(/which is not configurable here/)
     }
   })
+
+  it('drops the catalog entry’s compat when the route repoints its api without setting compat', () => {
+    // openai-codex catalog models carry openai-codex-responses compat
+    // (supportsAdditionalTools, supportsMidConvoSystemMessages, etc.). When a
+    // proxy route repoints them to openai-responses with no compat block, that
+    // other protocol's compat must not leak through `...base`.
+    const catalog = getBuiltinModels('openai-codex') as readonly Model<Api>[]
+    const codexModel = catalog.find(model => model.api === 'openai-codex-responses' && model.compat !== undefined)
+    if (codexModel === undefined) throw new Error('openai-codex ships no model with compat')
+
+    const models = modelsOf({
+      'openai-codex': {
+        api: 'openai-responses',
+        baseURL: 'https://pool.example.test/v1',
+        models: [{ id: codexModel.id }],
+      },
+    }, 'openai-codex')
+
+    const resolved = models.get(codexModel.id)
+    expect(resolved?.api).toBe('openai-responses')
+    expect(resolved).not.toHaveProperty('compat')
+  })
 })
 
 describe('resolution snapshots', () => {
