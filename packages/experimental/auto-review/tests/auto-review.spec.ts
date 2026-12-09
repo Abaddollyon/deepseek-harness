@@ -2140,7 +2140,7 @@ describe('logged-fact failures', () => {
     try {
       const probe = registerProbe(ctx)
       const { session, agent } = await autoSession(ctx, 'configured-route')
-      appendHeader(session, [projectToolSchema(ctx.tools.get('probe')!)])
+      appendHeader(session, [projectToolSchema(ctx.tools.get('probe')!, true)])
       const callId = brandString<ToolCallId>('call-route-1')
       appendAssistant(session, [{ type: 'tool-call', id: callId, name: 'probe', arguments: '{"path":"a.ts"}' }])
       appendNativeCall(session, callId, 'probe', '{"path":"a.ts"}')
