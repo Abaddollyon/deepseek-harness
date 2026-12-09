@@ -312,7 +312,16 @@ export class ReactLoopAgent implements Agent {
     )
     signal.throwIfAborted()
     if (decision.kind === 'reject') return decision
-    return { ...decision, assembly, selection, toolStep }
+    const effectiveSelection = decision.selection ?? selection
+    const selectionChanged = decision.selection !== undefined
+      && (decision.selection.provider !== selection.provider
+        || decision.selection.model !== selection.model
+        || decision.selection.reasoningEffort !== selection.reasoningEffort)
+    const effectiveAssembly = selectionChanged
+      ? await this.loopCtx.systemPrompt.assemble({ ...assembleContextFor(this, signal), modelSelection: effectiveSelection, toolStep })
+      : assembly
+    signal.throwIfAborted()
+    return { ...decision, assembly: effectiveAssembly, selection: effectiveSelection, toolStep }
   }
 
   /** Open one turn before claiming its first proposed step. */
@@ -430,12 +439,13 @@ export class ReactLoopAgent implements Agent {
     const { turn, step, abort: { signal } } = this.phase
     signal.throwIfAborted()
 
-    const { assembly } = decision
+    const activeAssembly = decision.assembly
+    let activeSelection = decision.selection
     let firstAttempt = true
     while (true) {
-      const { config, preparedCall } = await this.prepareRequest(turn, step, decision.selection, signal)
-      const currentContext = this.loopCtx.systemPrompt.refreshContext(assembly, {
-        ...assembleContextFor(this, signal), modelSelection: decision.selection,
+      const { config, preparedCall } = await this.prepareRequest(turn, step, activeSelection, signal)
+      const currentContext = this.loopCtx.systemPrompt.refreshContext(activeAssembly, {
+        ...assembleContextFor(this, signal), modelSelection: activeSelection,
       })
       const sections = renderContextSections(currentContext)
       const context = this.runtimeContext.project(sections)
@@ -443,7 +453,7 @@ export class ReactLoopAgent implements Agent {
       const startsRequestSeries = firstAttempt && decision.startsRequestSeries === true
       let contextAdmitted = false
       // A retry writes only the rebuild that an intervening compaction requires.
-      for (const { message, intent } of assembly.systemUpdates(!firstAttempt)) {
+      for (const { message, intent } of activeAssembly.systemUpdates(!firstAttempt)) {
         this.session.append('system/message', { turn, step, message }, intent)
       }
       if (firstAttempt) {
@@ -462,7 +472,7 @@ export class ReactLoopAgent implements Agent {
         this.session.append('user/message', context, { surfaceOp: 'append' })
       }
       firstAttempt = false
-      const request = this.buildRequest(config, preparedCall, assembly.tools, { turn, step }, startsRequestSeries, signal)
+      const request = this.buildRequest(config, preparedCall, activeAssembly.tools, { turn, step }, startsRequestSeries, signal)
       const live = new AssistantStreamAttempt(
         this.session.id,
         ++this.assistantAttemptCounter,
@@ -536,6 +546,7 @@ export class ReactLoopAgent implements Agent {
               turn,
               step,
               provider: request.provider,
+              model: request.model,
               failure: finish.failure,
               retryPolicy: preparedCall?.retryPolicy,
               signal,
@@ -545,6 +556,9 @@ export class ReactLoopAgent implements Agent {
           signal.throwIfAborted()
           if (action?.kind !== 'retry') {
             throw LlmError.fromFailure(finish.failure)
+          }
+          if (action.selection !== undefined) {
+            activeSelection = action.selection
           }
           continue
         }

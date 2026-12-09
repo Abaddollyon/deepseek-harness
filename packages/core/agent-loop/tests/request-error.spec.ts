@@ -149,4 +149,67 @@ describe('agent/request-error', () => {
       data: { reason: { kind: 'error' } },
     })
   })
+
+  it('switches provider and model mid-step when agent/request-error returns a retry selection', async () => {
+    const primary = new MockAdapter([fail('rate limited', 'RATE_LIMIT')])
+    const fallback = new MockAdapter([textResponse('recovered on fallback')])
+    const ctx = await harness(primary)
+    ctx.llm.registerAdapter(['fallback-pool'], fallback)
+    const agent = await ctx.agentLoop.create(brandString<SessionId>('request-error-failover'), {
+      provider: 'mock',
+      model: 'primary-model',
+    })
+
+    const observed: { provider: string; model: string; code: string }[] = []
+    ctx.on('agent/request-error', async ({ provider, model, failure }) => {
+      observed.push({ provider, model, code: failure.code })
+      if (provider === 'mock') {
+        return { kind: 'retry', selection: { provider: 'fallback-pool', model: 'backup-model' } }
+      }
+      return undefined
+    })
+
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
+    await agent.whenIdle()
+
+    expect(observed).toEqual([{ provider: 'mock', model: 'primary-model', code: 'RATE_LIMIT' }])
+    expect(primary.requests).toHaveLength(1)
+    expect(fallback.requests).toHaveLength(1)
+    expect(fallback.requests[0]).toMatchObject({ provider: 'fallback-pool', model: 'backup-model' })
+    // No explicit model/selection event was fabricated; projection truthfully reflects lastUsed.
+    expect(agent.session.snapshotEvents().filter(event => event.type === 'model/selection')).toHaveLength(0)
+    expect(agent.model.current()).toMatchObject({ provider: 'fallback-pool', model: 'backup-model' })
+    expect(agent.session.snapshotEvents().find(event => event.type === 'turn/end')).toMatchObject({
+      type: 'turn/end',
+      data: { reason: { kind: 'completed' } },
+    })
+    expect(agent.session.snapshotEvents().flatMap(event =>
+      event.type === 'request/header' ? [event.data.reason] : [])).toEqual(['initial', 'change'])
+  })
+
+  it('allows agent/pre-step to override step selection without fabricating model/selection', async () => {
+    const primary = new MockAdapter([textResponse('unused')])
+    const routed = new MockAdapter([textResponse('routed')])
+    const ctx = await harness(primary)
+    ctx.llm.registerAdapter(['routed-pool'], routed)
+    const agent = await ctx.agentLoop.create(brandString<SessionId>('pre-step-override'), {
+      provider: 'mock',
+      model: 'primary-model',
+    })
+
+    ctx.on('agent/pre-step', async (_payload, next) => {
+      const decision = await next()
+      if (decision.kind !== 'enter') return decision
+      return { ...decision, selection: { provider: 'routed-pool', model: 'fast-model' } }
+    })
+
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
+    await agent.whenIdle()
+
+    expect(primary.requests).toHaveLength(0)
+    expect(routed.requests).toHaveLength(1)
+    expect(routed.requests[0]).toMatchObject({ provider: 'routed-pool', model: 'fast-model' })
+    expect(agent.session.snapshotEvents().filter(event => event.type === 'model/selection')).toHaveLength(0)
+    expect(agent.model.current()).toMatchObject({ provider: 'routed-pool', model: 'fast-model' })
+  })
 })
