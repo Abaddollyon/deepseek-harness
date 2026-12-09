@@ -160,7 +160,7 @@ describe('agent/request-error', () => {
       model: 'primary-model',
     })
 
-    const observed: { provider: string; model: string; code: string }[] = []
+    const observed: { provider: string; model: string | undefined; code: string }[] = []
     ctx.on('agent/request-error', async ({ provider, model, failure }) => {
       observed.push({ provider, model, code: failure.code })
       if (provider === 'mock') {
