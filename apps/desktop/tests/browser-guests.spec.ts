@@ -5,7 +5,7 @@ import { DESKTOP_IPC } from '../src/ipc.ts'
 
 const sessionMocks = vi.hoisted(() => {
   const byPartition = new Map<string, {
-    willDownload: Array<(event: { preventDefault: () => void }, item: { getURL: () => string }) => void>
+    willDownload: Array<(event: { preventDefault: () => void }, item: Record<string, unknown>) => void>
     onBeforeRequest: ReturnType<typeof vi.fn>
   }>()
   const fromPartition = vi.fn((partition: string) => {
@@ -19,7 +19,7 @@ const sessionMocks = vi.hoisted(() => {
       setPermissionCheckHandler: vi.fn(),
       setDevicePermissionHandler: vi.fn(),
       setDisplayMediaRequestHandler: vi.fn(),
-      on: vi.fn((event: string, listener: (ev: { preventDefault: () => void }, item: { getURL: () => string }) => void) => {
+      on: vi.fn((event: string, listener: (ev: { preventDefault: () => void }, item: Record<string, unknown>) => void) => {
         if (event === 'will-download') record!.willDownload.push(listener)
       }),
       webRequest: { onBeforeRequest: record.onBeforeRequest },
@@ -29,7 +29,7 @@ const sessionMocks = vi.hoisted(() => {
 })
 
 vi.mock('electron', () => ({
-  app: { isPackaged: true },
+  app: { isPackaged: true, getPath: vi.fn(() => '/tmp/downloads') },
   session: { fromPartition: sessionMocks.fromPartition },
 }))
 
@@ -62,6 +62,11 @@ describe('DesktopBrowserGuests — Persistent Co-Browser, OAuth Popups, Download
     expect(a2.partition).toBe(a1.partition)
     expect(b.partition).not.toBe(a1.partition)
     expect(b.partition.startsWith('persist:dsh-sidebar-browser-')).toBe(true)
+
+    // Ephemeral ungrouped sessions stay in-memory (no persist: prefix) to avoid disk partition leaks
+    const ephem = guests.acquire(owner, 'session:temp-123')
+    expect(ephem.partition.startsWith('dsh-sidebar-browser-')).toBe(true)
+    expect(ephem.partition.startsWith('persist:')).toBe(false)
   })
 
   it('allows sandboxed OAuth/SSO popups in the same partition while routing normal links to tabs and blocking host SSRF', () => {
@@ -94,6 +99,18 @@ describe('DesktopBrowserGuests — Persistent Co-Browser, OAuth Popups, Download
     expect(oauthResult.overrideBrowserWindowOptions?.webPreferences?.partition).toBe(res.partition)
     expect(oauthResult.overrideBrowserWindowOptions?.webPreferences?.sandbox).toBe(true)
     expect(oauthResult.overrideBrowserWindowOptions?.webPreferences?.nodeIntegration).toBe(false)
+    expect(oauthResult.overrideBrowserWindowOptions?.webPreferences?.disableDialogs).toBe(true)
+
+    // Arbitrary non-OAuth https new-window popup is NOT allowed as native popup; routed to tab instead
+    const arbitraryPopup = windowOpenHandler!({
+      url: 'https://evil.example/phish',
+      disposition: 'new-window',
+    }) as { action: string }
+    expect(arbitraryPopup.action).toBe('deny')
+    expect(owner.send).toHaveBeenCalledWith(DESKTOP_IPC.browserOpenRequested, {
+      lease: res.lease,
+      url: 'https://evil.example/phish',
+    })
 
     // Normal article link -> opens new Co-Browser tab & denies native window
     const normalResult = windowOpenHandler!({
@@ -112,6 +129,23 @@ describe('DesktopBrowserGuests — Persistent Co-Browser, OAuth Popups, Download
       disposition: 'new-window',
     }) as { action: string }
     expect(hostResult.action).toBe('deny')
+
+    // Created popup windows are hardened via did-create-window and closed on release
+    const childContents = Object.assign(new EventEmitter(), {
+      setWindowOpenHandler: vi.fn(),
+    })
+    const childWindow = Object.assign(new EventEmitter(), {
+      webContents: childContents,
+      isDestroyed: () => false,
+      close: vi.fn(),
+    })
+    guest.emit('did-create-window', childWindow)
+    expect(childContents.setWindowOpenHandler).toHaveBeenCalledTimes(1)
+    const childNavEv = { isMainFrame: true, url: 'data:text/html,evil', preventDefault: vi.fn() }
+    childContents.emit('will-frame-navigate', childNavEv)
+    expect(childNavEv.preventDefault).toHaveBeenCalledTimes(1)
+    guest.emit('destroyed')
+    expect(childWindow.close).toHaveBeenCalledTimes(1)
   })
 
   it('allows normal HTTPS/blob downloads while blocking downloads from the DSH host', () => {
@@ -122,8 +156,28 @@ describe('DesktopBrowserGuests — Persistent Co-Browser, OAuth Popups, Download
     expect(hooks.willDownload.length).toBe(1)
 
     const pdfEvent = { preventDefault: vi.fn() }
-    hooks.willDownload[0]!(pdfEvent, { getURL: () => 'https://billing.example.com/invoice.pdf' })
+    const setSaveDialogOptions = vi.fn()
+    hooks.willDownload[0]!(pdfEvent, {
+      getURL: () => 'https://billing.example.com/invoice.pdf',
+      getURLChain: () => ['https://billing.example.com/invoice.pdf'],
+      getFilename: () => '../../evil-invoice.pdf',
+      getMimeType: () => 'application/pdf',
+      setSaveDialogOptions,
+    })
     expect(pdfEvent.preventDefault).not.toHaveBeenCalled()
+    expect(setSaveDialogOptions).toHaveBeenCalledTimes(1)
+    const opts = setSaveDialogOptions.mock.calls[0]![0] as { defaultPath: string }
+    expect(opts.defaultPath.startsWith('/tmp/downloads/')).toBe(true)
+    expect(opts.defaultPath.slice('/tmp/downloads/'.length)).not.toContain('/')
+    expect(opts.defaultPath.slice('/tmp/downloads/'.length)).not.toContain('\\')
+
+    // Redirect chain containing the DSH host is blocked even if final URL is external
+    const chainEvent = { preventDefault: vi.fn() }
+    hooks.willDownload[0]!(chainEvent, {
+      getURL: () => 'https://cdn.example.com/file.pdf',
+      getURLChain: () => ['http://127.0.0.1:4200/redirect', 'https://cdn.example.com/file.pdf'],
+    })
+    expect(chainEvent.preventDefault).toHaveBeenCalledTimes(1)
 
     const hostEvent = { preventDefault: vi.fn() }
     hooks.willDownload[0]!(hostEvent, { getURL: () => 'http://127.0.0.1:4200/internal.json' })

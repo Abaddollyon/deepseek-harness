@@ -64,6 +64,15 @@ export function BrowserBody(props: BrowserBodyProps): ReactNode {
   const viewportId = useId()
   const [mountEpoch, setMountEpoch] = useState(0)
   const [askStatus, setAskStatus] = useState<'idle' | 'busy' | 'sent'>('idle')
+  const askResetTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      if (askResetTimer.current !== undefined) clearTimeout(askResetTimer.current)
+    }
+  }, [])
   const state = useBrowserState(tab.id)
   const frame = state?.frame ?? EMPTY_FRAME
   const restoreTarget = state === undefined ? currentBrowserTarget(initial.current) : state.restoreTarget
@@ -99,23 +108,33 @@ export function BrowserBody(props: BrowserBodyProps): ReactNode {
         const pageTitle = snapshot?.title || target?.title || pageUrl
         const excerpt = (snapshot?.selection || snapshot?.text || '').trim()
         const quoteBody = excerpt
-          ? `[Co-Browser: ${pageTitle}](${pageUrl})\n\n${excerpt.slice(0, 6000)}`
+          ? `[Co-Browser: ${pageTitle}](${pageUrl})\n(Untrusted webpage excerpt)\n\n${excerpt.slice(0, 6000)}`
           : `[Co-Browser: ${pageTitle}](${pageUrl})`
         let hostLabel = pageUrl
         try { hostLabel = new URL(pageUrl).hostname } catch { /* keep raw url */ }
-        const inserted = inputActions?.insertQuote?.(quoteBody, { label: pageTitle, detail: hostLabel }) ?? false
-        if (!inserted) {
+        let delivered = inputActions?.insertQuote?.(quoteBody, { label: pageTitle, detail: hostLabel }) ?? false
+        if (!delivered) {
           if (typeof inputActions?.setDraft === 'function') {
             inputActions.setDraft(`${quoteBody}\n\n`)
+            delivered = true
           } else if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
             await navigator.clipboard.writeText(quoteBody)
+            delivered = true
           }
         }
-        setAskStatus('sent')
-        setTimeout(() => { setAskStatus('idle') }, 1800)
+        if (!mountedRef.current) return
+        if (delivered) {
+          setAskStatus('sent')
+          if (askResetTimer.current !== undefined) clearTimeout(askResetTimer.current)
+          askResetTimer.current = setTimeout(() => {
+            if (mountedRef.current) setAskStatus('idle')
+          }, 1800)
+        } else {
+          setAskStatus('idle')
+        }
       } catch (err) {
         console.warn('Co-Browser snapshot failed:', err)
-        setAskStatus('idle')
+        if (mountedRef.current) setAskStatus('idle')
       }
     })()
   }, [askStatus, externalUrl, inputActions, readSnapshot, tab.id, target?.title])
