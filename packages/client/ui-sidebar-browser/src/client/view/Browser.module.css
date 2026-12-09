@@ -46,6 +46,36 @@
   cursor: default;
 }
 
+.askButton {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  height: 26px;
+  padding: 0 9px;
+  color: var(--dsw-alias-brand-primary);
+  font: var(--dsw-font-xxxs-11);
+  font-weight: 600;
+  white-space: nowrap;
+  background: color-mix(in srgb, var(--dsw-alias-brand-primary) 12%, transparent);
+  border: 0.5px solid color-mix(in srgb, var(--dsw-alias-brand-primary) 35%, transparent);
+  border-radius: var(--dsw-radius-sm);
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .askButton:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--dsw-alias-brand-primary) 20%, transparent);
+  }
+}
+
+.askButton:disabled {
+  color: var(--dsw-alias-label-quaternary);
+  background: transparent;
+  border-color: var(--dsw-alias-border-l2);
+  cursor: default;
+}
+
 .sandboxOff {
   color: var(--dsw-alias-state-error-primary);
   background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 10%, transparent);

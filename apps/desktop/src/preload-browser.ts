@@ -19,6 +19,7 @@ export function createDesktopBrowserBridge(): DesktopBrowserBridge {
   return {
     acquire: workspace => ipcRenderer.invoke(DESKTOP_IPC.browserAcquire, workspace) as ReturnType<DesktopBrowserBridge['acquire']>,
     release: lease => ipcRenderer.invoke(DESKTOP_IPC.browserRelease, lease) as Promise<void>,
+    readSnapshot: lease => ipcRenderer.invoke(DESKTOP_IPC.browserReadSnapshot, lease) as ReturnType<NonNullable<DesktopBrowserBridge['readSnapshot']>>,
     onOpenRequested(lease, listener) {
       let callbacks = listeners.get(lease)
       if (callbacks === undefined) { callbacks = new Set(); listeners.set(lease, callbacks) }

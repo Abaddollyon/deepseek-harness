@@ -16,6 +16,16 @@ export interface DesktopBrowserOpenRequest {
   readonly url: string
 }
 
+/** Redacted, user-triggered snapshot of a Co-Browser tab (excludes form inputs and passwords). */
+export interface DesktopBrowserSnapshot {
+  readonly url: string
+  readonly title: string
+  readonly text: string
+  readonly selection: string
+  readonly truncated: boolean
+  readonly capturedAt: string
+}
+
 /** Origin-scoped operations; no Electron objects or arbitrary IPC cross this interface. */
 export interface DesktopBrowserBridge {
   /** @param workspace - resolved storage account. @returns one approved guest reservation. */
@@ -24,4 +34,6 @@ export interface DesktopBrowserBridge {
   release(lease: DesktopBrowserLeaseId): Promise<void>
   /** @param lease - originating guest. @param listener - approved URL consumer. @returns unsubscribe callback. */
   onOpenRequested(lease: DesktopBrowserLeaseId, listener: (url: string) => void): () => void
+  /** Explicitly capture a redacted text snapshot of the caller's active tab on user request. */
+  readSnapshot?(lease: DesktopBrowserLeaseId): Promise<DesktopBrowserSnapshot>
 }

@@ -1,5 +1,6 @@
 /** Carrier-neutral page navigation and observable state. */
 import type { HostObservable } from '@deepseek-ai/dsh-client-ui-slots/client'
+import type { DesktopBrowserSnapshot } from '../../types.ts'
 import type { BrowserTarget } from './url.ts'
 
 /** A loading failure, optionally carrying the underlying browser's diagnostic. */
@@ -37,6 +38,8 @@ export interface BrowserFrame extends HostObservable<BrowserFrameState> {
   goForward(): void
   /** Reload the current address without creating a new history entry. */
   reload(): void
+  /** Explicitly capture a redacted text snapshot of the current page on user click. */
+  readSnapshot?(): Promise<DesktopBrowserSnapshot | undefined>
   /** @returns after the page, listeners and pending initialization have been released; repeated calls join disposal. */
   dispose(): Promise<void>
 }

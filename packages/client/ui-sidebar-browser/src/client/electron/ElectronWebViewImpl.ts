@@ -1,6 +1,6 @@
 /** Electron navigation and guest lifetime, independent from DOM placement. */
 import { createSnapshotStore, type SnapshotStore } from '@deepseek-ai/dsh-client-store'
-import type { DesktopBrowserBridge, DesktopBrowserLeaseId } from '../../types.ts'
+import type { DesktopBrowserBridge, DesktopBrowserLeaseId, DesktopBrowserSnapshot } from '../../types.ts'
 import type { ElectronWebviewPresentation, WebviewElement } from './ElectronWebviewPresentation.ts'
 import { emptyBrowserFrame, type BrowserFrame, type BrowserFrameState, type BrowserLoadError } from '../browser/BrowserFrame.ts'
 import type { BrowserPageOptions } from '../browser/BrowserPage.ts'
@@ -106,6 +106,14 @@ export class ElectronWebViewImpl implements BrowserFrame {
       if (this.ready) this.loadPending()
       else this.initialize()
     } else this.navigate('reload')
+  }
+
+  /** Explicitly capture a redacted text snapshot of the current tab via Electron IPC. */
+  async readSnapshot(): Promise<DesktopBrowserSnapshot | undefined> {
+    if (this.lifetime.signal.aborted || !this.ready || this.lease === undefined || this.bridge.readSnapshot === undefined) {
+      return undefined
+    }
+    return await this.bridge.readSnapshot(this.lease)
   }
 
   /** @returns after pending initialization and the owned guest have been released. */

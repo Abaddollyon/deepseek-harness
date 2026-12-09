@@ -2,6 +2,7 @@
 import { createSnapshotStore, type BoundActions, type SnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type { TabId } from '@deepseek-ai/dsh-client-ui-dockkit/client'
 import type { HostObservable } from '@deepseek-ai/dsh-client-ui-slots/client'
+import type { DesktopBrowserSnapshot } from '../../types.ts'
 import type { BrowserFrameState } from './BrowserFrame.ts'
 import type { BrowserPage, BrowserPageFactory } from './BrowserPage.ts'
 import { currentBrowserTarget, type BrowserTabState } from './BrowserPersistence.ts'
@@ -124,6 +125,12 @@ export class BrowserController implements HostObservable<BrowserControllerState>
     else this.command(() => { this.page.frame.reload() })
   }
 
+  /** Explicitly capture a redacted text snapshot of the current tab on user click. */
+  async readSnapshot(): Promise<DesktopBrowserSnapshot | undefined> {
+    if (this.disposed || this.page.frame.readSnapshot === undefined) return undefined
+    return await this.page.frame.readSnapshot()
+  }
+
   /**
    * Apply the optional embedding-sandbox control; unsupported providers remain unchanged.
    * @param enabled - whether to enforce the provider's embedding sandbox.
@@ -202,6 +209,8 @@ export interface BrowserInjected {
   reload(tabId: TabId): void
   /** @param tabId - owning tab. @param enabled - provider's optional sandbox control. */
   setSandbox(tabId: TabId, enabled: boolean): void
+  /** Explicitly read a redacted text snapshot of the active tab on user click. */
+  readSnapshot(tabId: TabId): Promise<DesktopBrowserSnapshot | undefined>
 }
 
 /**
@@ -263,5 +272,6 @@ export function createBrowserControllers(actions: BoundActions<BrowserStore>, cr
     goForward: (id) => { controller(id)?.goForward() },
     reload: (id) => { controller(id)?.reload() },
     setSandbox: (id, enabled) => { controller(id)?.setSandbox(enabled) },
+    readSnapshot: async id => await controller(id)?.readSnapshot(),
   }
 }

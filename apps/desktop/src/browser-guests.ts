@@ -1,8 +1,92 @@
 /** Main-process ownership and fixed isolation policy for Sidebar webview guests. */
-import { randomUUID } from 'node:crypto'
-import { app, session, type BrowserWindow, type Session, type WebContents } from 'electron'
-import type { DesktopBrowserLeaseId, DesktopBrowserOpenRequest, DesktopBrowserReservation } from '@deepseek-ai/dsh-client-ui-sidebar-browser/types'
+import { createHash, randomUUID } from 'node:crypto'
+import { app, session, type BrowserWindow, type DownloadItem, type Session, type WebContents } from 'electron'
+import type {
+  DesktopBrowserLeaseId,
+  DesktopBrowserOpenRequest,
+  DesktopBrowserReservation,
+  DesktopBrowserSnapshot,
+} from '@deepseek-ai/dsh-client-ui-sidebar-browser/types'
 import { DESKTOP_IPC } from './ipc.ts'
+
+const SNAPSHOT_MAX_CHARS = 12_000
+
+const OAUTH_HOST_ALLOWLIST = new Set([
+  'accounts.google.com',
+  'login.microsoftonline.com',
+  'login.live.com',
+  'appleid.apple.com',
+  'auth0.com',
+  'id.twitch.tv',
+  'discord.com',
+  'login.yahoo.com',
+  'checkout.stripe.com',
+])
+
+const OAUTH_PATH_RE = /\/(oauth2?|authorize|login\/oauth|sso|saml|oidc|signin|sign-in|auth\/|ideal|checkout)\b/i
+
+/** Check whether a popup URL looks like a legitimate HTTPS OAuth / SSO / checkout auth popup. */
+export function isOAuthPopupUrl(value: string): boolean {
+  if (!URL.canParse(value)) return false
+  const url = new URL(value)
+  if (url.protocol !== 'https:' || url.username !== '' || url.password !== '') return false
+  const host = url.hostname.toLowerCase()
+  if (OAUTH_HOST_ALLOWLIST.has(host) || host.endsWith('.auth0.com') || host.endsWith('.okta.com') || host.endsWith('.onelogin.com')) {
+    return true
+  }
+  return OAUTH_PATH_RE.test(url.pathname) || url.searchParams.has('redirect_uri') || url.searchParams.has('client_id')
+}
+
+/** Deterministic, workspace-isolated persistent Chromium partition name. */
+export function persistentBrowserPartition(workspace: string): string {
+  const digest = createHash('sha256').update(workspace).digest('hex').slice(0, 24)
+  return `persist:dsh-sidebar-browser-${digest}`
+}
+
+const SNAPSHOT_SCRIPT = `(() => {
+  const MAX = ${SNAPSHOT_MAX_CHARS};
+  const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG', 'INPUT', 'TEXTAREA', 'SELECT', 'OPTION', 'BUTTON']);
+  const parts = [];
+  let length = 0;
+  let truncated = false;
+  const walk = (node) => {
+    if (!node || truncated) return;
+    if (node.nodeType === 1) {
+      const el = node;
+      if (SKIP_TAGS.has(el.tagName)) return;
+      if (el.getAttribute && (el.getAttribute('aria-hidden') === 'true' || el.hidden)) return;
+      const ac = (el.getAttribute && el.getAttribute('autocomplete') || '').toLowerCase();
+      if (ac.includes('password') || ac.startsWith('cc-')) return;
+      for (let child = el.firstChild; child; child = child.nextSibling) {
+        walk(child);
+        if (truncated) return;
+      }
+      return;
+    }
+    if (node.nodeType === 3) {
+      const raw = (node.nodeValue || '').replace(/\\s+/g, ' ').trim();
+      if (!raw) return;
+      if (length + raw.length + 1 > MAX) {
+        parts.push(raw.slice(0, Math.max(0, MAX - length)));
+        truncated = true;
+        return;
+      }
+      parts.push(raw);
+      length += raw.length + 1;
+    }
+  };
+  if (document.body) walk(document.body);
+  const selObj = window.getSelection ? window.getSelection() : null;
+  const selection = selObj ? String(selObj.toString() || '').trim().slice(0, 4000) : '';
+  return {
+    url: String(window.location.href || ''),
+    title: String(document.title || ''),
+    text: parts.join(' ').trim(),
+    selection,
+    truncated,
+    capturedAt: new Date().toISOString(),
+  };
+})()`
 
 interface GuestLease {
   readonly owner: WebContents
@@ -21,7 +105,8 @@ export class DesktopBrowserGuests {
   constructor(private readonly hostUrl: () => string | undefined) {}
 
   /**
-   * Reserve one guest in a workspace's process-lifetime partition.
+   * Reserve one guest in a workspace's persistent storage partition so logins
+   * and cookies survive restarts while remaining isolated per workspace.
    * @param owner - authenticated primary application WebContents.
    * @param workspace - workspace identity received over IPC.
    * @returns opaque lease and the partition approved for it.
@@ -32,13 +117,42 @@ export class DesktopBrowserGuests {
     }
     let partition = this.partitions.get(workspace)
     if (partition === undefined) {
-      partition = `dsh-sidebar-browser-${randomUUID()}`
+      partition = persistentBrowserPartition(workspace)
       this.configureSession(session.fromPartition(partition))
       this.partitions.set(workspace, partition)
     }
     const lease = randomUUID() as DesktopBrowserLeaseId
     this.leases.set(lease, { owner, partition, attached: false })
     return { lease, partition }
+  }
+
+  /**
+   * Explicitly read a redacted, read-only text snapshot of the caller's active
+   * Co-Browser tab (excludes all form inputs, textareas, and password fields).
+   * Invoked strictly on explicit user action (e.g. clicking "Ask Raven").
+   */
+  async readSnapshot(owner: WebContents, id: unknown): Promise<DesktopBrowserSnapshot> {
+    if (typeof id !== 'string') throw new Error('desktop browser: invalid guest lease')
+    const lease = this.leases.get(id as DesktopBrowserLeaseId)
+    if (lease === undefined) throw new Error('desktop browser: unknown guest lease')
+    if (lease.owner !== owner) throw new Error('desktop browser: guest belongs to another window')
+    const guest = lease.guest
+    if (guest === undefined || guest.isDestroyed()) {
+      throw new Error('desktop browser: tab is not ready')
+    }
+    const currentUrl = guest.getURL()
+    if (!this.allowedNavigation(currentUrl)) {
+      throw new Error('desktop browser: snapshot unavailable for this page')
+    }
+    const raw = await guest.executeJavaScript(SNAPSHOT_SCRIPT, true) as Partial<DesktopBrowserSnapshot> | null
+    return {
+      url: typeof raw?.url === 'string' && raw.url ? raw.url : currentUrl,
+      title: typeof raw?.title === 'string' ? raw.title : '',
+      text: typeof raw?.text === 'string' ? raw.text : '',
+      selection: typeof raw?.selection === 'string' ? raw.selection : '',
+      truncated: raw?.truncated === true,
+      capturedAt: typeof raw?.capturedAt === 'string' ? raw.capturedAt : new Date().toISOString(),
+    }
   }
 
   /**
@@ -108,12 +222,38 @@ export class DesktopBrowserGuests {
         lease.releaseInput = attachInput(guest, id)
         guest.once('destroyed', () => { lease.releaseInput?.(); this.leases.delete(id) })
       })
-      guest.setWindowOpenHandler(({ url, postBody }) => {
+      guest.setWindowOpenHandler(({ url, postBody, disposition }) => {
         const lease = attachedLease === undefined ? undefined : this.leases.get(attachedLease)
         if (attachedLease !== undefined && lease?.guest === guest && lease.owner === owner && !owner.isDestroyed()
-          && postBody === undefined && this.allowedNavigation(url)) {
-          const request: DesktopBrowserOpenRequest = { lease: attachedLease, url: new URL(url).href }
-          owner.send(DESKTOP_IPC.browserOpenRequested, request)
+          && this.allowedNavigation(url)) {
+          if (isOAuthPopupUrl(url) || (disposition === 'new-window' && url.startsWith('https://'))) {
+            return {
+              action: 'allow',
+              overrideBrowserWindowOptions: {
+                width: 520,
+                height: 680,
+                autoHideMenuBar: true,
+                webPreferences: {
+                  partition: lease.partition,
+                  nodeIntegration: false,
+                  nodeIntegrationInWorker: false,
+                  nodeIntegrationInSubFrames: false,
+                  contextIsolation: true,
+                  sandbox: true,
+                  webSecurity: true,
+                  allowRunningInsecureContent: false,
+                  webviewTag: false,
+                  plugins: false,
+                  navigateOnDragDrop: false,
+                  devTools: !app.isPackaged,
+                },
+              },
+            }
+          }
+          if (postBody === undefined) {
+            const request: DesktopBrowserOpenRequest = { lease: attachedLease, url: new URL(url).href }
+            owner.send(DESKTOP_IPC.browserOpenRequested, request)
+          }
         }
         return { action: 'deny' }
       })
@@ -143,7 +283,12 @@ export class DesktopBrowserGuests {
     browserSession.setPermissionCheckHandler(() => false)
     browserSession.setDevicePermissionHandler(() => false)
     browserSession.setDisplayMediaRequestHandler((_request, callback) => { callback({}) })
-    browserSession.on('will-download', (event) => { event.preventDefault() })
+    browserSession.on('will-download', (event, item: DownloadItem) => {
+      const downloadUrl = item?.getURL?.() ?? ''
+      if (!this.allowedDownload(downloadUrl)) {
+        event.preventDefault()
+      }
+    })
     browserSession.webRequest.onBeforeRequest((details, callback) => {
       const url = new URL(details.url)
       const network = ['http:', 'https:', 'ws:', 'wss:'].includes(url.protocol)
@@ -151,6 +296,14 @@ export class DesktopBrowserGuests {
         ? url.username !== '' || url.password !== '' || this.isApplicationHost(url)
         : !['about:', 'data:', 'blob:'].includes(url.protocol) })
     })
+  }
+
+  private allowedDownload(value: string): boolean {
+    if (!URL.canParse(value)) return false
+    const url = new URL(value)
+    if (url.protocol === 'blob:' || url.protocol === 'data:') return true
+    return ['http:', 'https:'].includes(url.protocol) && url.username === '' && url.password === ''
+      && !this.isApplicationHost(url)
   }
 
   private allowedNavigation(value: string): boolean {
