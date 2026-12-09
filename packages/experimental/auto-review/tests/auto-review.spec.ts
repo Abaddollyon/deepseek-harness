@@ -2127,4 +2127,48 @@ describe('logged-fact failures', () => {
     expect(probe.runs()).toBe(0)
     expect(adapter.requests).toHaveLength(0)
   })
+
+  it('routes review requests to a configured provider/model override', async () => {
+    const cheapAdapter = new RecordingAdapter([decisionChunks('{"risk":"low","decision":"allow"}')])
+    const { ctx, adapter, auto } = await harness([decisionChunks('{"risk":"low","decision":"allow"}')])
+    await auto.dispose()
+    const unregisterCheap = ctx.llm.registerAdapter(['cheap-pool'], cheapAdapter)
+    const configured = await ctx.plugin(AutoReview, {
+      provider: 'cheap-pool',
+      model: 'gpt-6-luna',
+    })
+    try {
+      const probe = registerProbe(ctx)
+      const { session, agent } = await autoSession(ctx, 'configured-route')
+      appendHeader(session, [projectToolSchema(ctx.tools.get('probe')!)])
+      const callId = brandString<ToolCallId>('call-route-1')
+      appendAssistant(session, [{ type: 'tool-call', id: callId, name: 'probe', arguments: '{"path":"a.ts"}' }])
+      appendNativeCall(session, callId, 'probe', '{"path":"a.ts"}')
+
+      const result = await executeToolFixture(ctx, {
+        signal: new AbortController().signal,
+        callId,
+        name: 'probe',
+        arguments: { path: 'a.ts' },
+        agent,
+      })
+
+      expect(result.isError, JSON.stringify(result.content)).toBe(false)
+      expect(probe.runs()).toBe(1)
+      expect(adapter.requests).toHaveLength(0)
+      expect(cheapAdapter.requests).toHaveLength(1)
+      expect(cheapAdapter.requests[0]?.provider).toBe('cheap-pool')
+      expect(cheapAdapter.requests[0]?.model).toBe('gpt-6-luna')
+    } finally {
+      await configured.dispose()
+      unregisterCheap()
+    }
+  })
+
+  it('rejects partial reviewer route configuration (provider without model or vice versa)', async () => {
+    const { ctx, auto } = await harness([])
+    await auto.dispose()
+    await expect(ctx.plugin(AutoReview, { provider: 'cheap-pool' })).rejects.toThrow(/provider and model/u)
+    await expect(ctx.plugin(AutoReview, { model: 'gpt-6-luna' })).rejects.toThrow(/provider and model/u)
+  })
 })

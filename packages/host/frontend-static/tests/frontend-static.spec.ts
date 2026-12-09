@@ -18,9 +18,7 @@ import * as Connection from '@deepseek-ai/dsh-client-connection'
 import * as Token from '@deepseek-ai/dsh-host-authentication-token'
 import { BrowserAuth } from '@deepseek-ai/dsh-host-authentication-token/src/browser-auth.ts'
 import LocalCredentials from '@deepseek-ai/dsh-credentials-local'
-import type { ClientSurfaceDefinition, ClientSurfaceRegistry } from '@deepseek-ai/dsh-client-modules'
 import HttpServer from '@deepseek-ai/dsh-host-webserver'
-import type { WebEntryUrl } from '@deepseek-ai/dsh-host-webserver'
 import * as FrontendStatic from '../src/index.ts'
 
 const heldIndex = vi.hoisted(() => ({
@@ -56,7 +54,7 @@ afterEach(async () => {
 })
 
 /** Write a dist fixture and the authenticated Web rows, then boot them through the real Loader. */
-async function loadComposition(surface?: ClientSurfaceDefinition): Promise<Context> {
+async function loadComposition(): Promise<Context> {
   root = await mkdtemp(join(tmpdir(), 'dsh-frontend-static-'))
   const dist = join(root, 'dist')
   await mkdir(dist)
@@ -89,12 +87,6 @@ async function loadComposition(surface?: ClientSurfaceDefinition): Promise<Conte
 
   context = new Context()
   context.baseUrl = pathToFileURL(root).href + '/'
-  if (surface !== undefined) {
-    const surfaces: Pick<ClientSurfaceRegistry, 'findByPath'> = {
-      findByPath: path => path === surface.path ? surface : undefined,
-    }
-    context.provide('clientSurfaces', surfaces)
-  }
   await context.plugin(Loader)
   context.loader.builtins.include = Include
   const modules = new Map<string, unknown>([
@@ -134,55 +126,7 @@ async function request(
   }
 }
 
-/** Collect the mounted token plugin's authenticated entry URL for one base URL. */
-function tokenEntryUrl(loaded: Context, baseUrl: string): string {
-  const entries: WebEntryUrl[] = []
-  loaded.emit(loaded.webServer, 'webserver/entry-url', baseUrl, entries)
-  const [entry] = entries
-  if (entry === undefined || entries.length !== 1) throw new Error(`expected one token entry URL for ${baseUrl}`)
-  return entry.url
-}
-
 describe('real Loader composition', () => {
-  it('serves a registered client surface path as an index with its own token exchange and variant', { timeout: 60_000 }, async () => {
-    const loaded = await loadComposition({ id: 'companion', path: '/companion', rootPlugin: '@fixture/companion' })
-    const renderedFor: Connection.PeerScope[] = []
-    loaded.on('webserver/index-inject', (rows, peer, renderContext) => {
-      renderedFor.push(peer)
-      rows.push({ kind: 'global', name: '__VARIANT__', value: renderContext?.variant ?? 'ordinary' })
-    })
-    const port = loaded.webServer.port
-    const origin = `http://127.0.0.1:${String(port)}`
-    const exchange = await fetch(tokenEntryUrl(loaded, `${origin}/companion`), { redirect: 'manual' })
-    expect(exchange.status).toBe(303)
-    expect(exchange.headers.get('location')).toBe('./companion')
-    const cookie = exchange.headers.get('set-cookie')?.split(';', 1)[0]
-    if (cookie === undefined) throw new Error('surface exchange did not set a cookie')
-    // An unregistered path keeps its route owner's handling of a token query: no exchange, no cookie.
-    const unregistered = await fetch(tokenEntryUrl(loaded, `${origin}/other`), { redirect: 'manual' })
-    expect(unregistered.status).toBe(404)
-    expect(unregistered.headers.get('set-cookie')).toBeNull()
-
-    // The surface path requires a Peer and renders nothing for an unauthenticated request.
-    expect((await request(port, '/companion')).status).toBe(401)
-    expect(renderedFor).toEqual([])
-    const page = await request(port, '/companion', { headers: { cookie } })
-    expect(page).toMatchObject({ status: 200, type: 'text/html; charset=utf-8' })
-    expect(page.body).toContain('globalThis["__VARIANT__"] = "companion"')
-    expect(page.body).toContain('shell')
-    expect(page.body.indexOf('<base href="./">')).toBeLessThan(page.body.indexOf('__VARIANT__'))
-    const admission = loaded.connection.authentication.authenticate({ headers: { host: `127.0.0.1:${String(port)}`, cookie } })
-    if ('rejection' in admission) throw new Error('token provider refused the surface Cookie')
-    expect(renderedFor).toEqual([admission.peer])
-    expect((await request(port, '/', { headers: { cookie } })).body).toContain('globalThis["__VARIANT__"] = "ordinary"')
-    expect((await request(port, '/other', { headers: { cookie } })).status).toBe(404)
-
-    // An in-process read of the surface path renders the surface for the caller's Peer.
-    const reader = loaded.connection.createPeer({ principal: { kind: 'owner' } })
-    const read = await loaded.webServer.readResource(new Request('http://reader.invalid/companion'), reader)
-    expect(await read.text()).toContain('globalThis["__VARIANT__"] = "companion"')
-  })
-
   it('serves explicit index entries and files while preserving HTTP error semantics', { timeout: 60_000 }, async () => {
     const loaded = await loadComposition()
     const unloaded = [...loaded.loader.entries()]

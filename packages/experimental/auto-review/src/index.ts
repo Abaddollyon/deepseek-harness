@@ -24,6 +24,7 @@ import {
   type ContentBlock,
   type GenerateOptions,
   type MessageSource,
+  type ReasoningEffortId,
   type RequestMessage,
   type StreamChunk,
   type ToolCallId,
@@ -151,6 +152,38 @@ interface ScopedPtcStart {
 export const name = 'experimental-auto-review'
 /** Complete host services required before Auto may be advertised. */
 export const inject = ['approval', 'llm', 'permissionPresets', 'sessions', 'tools', 'workingDirectory']
+
+/**
+ * Optional route override for the authorization reviewer. When omitted, review
+ * requests reuse the active Session's own provider and model; setting both
+ * `provider` and `model` routes review calls to a dedicated fast/low-cost model.
+ */
+export interface Config {
+  readonly provider?: string
+  readonly model?: string
+  readonly reasoningEffort?: ReasoningEffortId
+}
+
+interface ReviewerRoute {
+  readonly provider?: string
+  readonly model?: string
+  readonly reasoningEffort?: ReasoningEffortId
+}
+
+function resolveReviewerRoute(config: Config | undefined): ReviewerRoute {
+  if (config === undefined) return {}
+  const provider = config.provider?.trim()
+  const model = config.model?.trim()
+  if ((provider !== undefined && provider.length > 0) !== (model !== undefined && model.length > 0)) {
+    throw new Error('auto-review: provider and model must both be non-empty strings when overriding the reviewer route')
+  }
+  const route: ReviewerRoute = {
+    ...provider !== undefined && provider.length > 0 ? { provider } : {},
+    ...model !== undefined && model.length > 0 ? { model } : {},
+    ...config.reasoningEffort !== undefined ? { reasoningEffort: config.reasoningEffort } : {},
+  }
+  return route
+}
 
 /** Return JSON text for one immutable logged value. */
 function json(value: unknown): string {
@@ -670,13 +703,14 @@ async function readDecision(stream: AsyncIterable<StreamChunk>): Promise<AutoRev
   return parseDecision(final.text)
 }
 
-/** Review one frozen pending action with the fixed policy and current LLM route. */
+/** Review one frozen pending action with the fixed policy and configured or current LLM route. */
 async function classifyRisk(
   ctx: Context,
   agent: Agent,
   exec: ToolExecution,
   signal: AbortSignal,
   shown: ShownSchemas,
+  route: ReviewerRoute,
 ): Promise<AutoReviewDecision> {
   const cwd = await ctx.workingDirectory.ensure(agent, signal)
   const snapshot = snapshotAutoReview(agent, exec, cwd, shown)
@@ -684,8 +718,9 @@ async function classifyRisk(
   // This review prompt is sent only through ctx.llm.stream and never enters a Session log.
   // The Session id also supplies provider routing and request-extension identity.
   const options: GenerateOptions = deepFreeze({
-    provider: snapshot.provider,
-    model: snapshot.model,
+    provider: route.provider ?? snapshot.provider,
+    model: route.model ?? snapshot.model,
+    ...route.reasoningEffort === undefined ? {} : { reasoningEffort: route.reasoningEffort },
     system: REVIEW_POLICY,
     messages: reviewMessages(snapshot),
     temperature: 0,
@@ -733,7 +768,8 @@ function failed(exec: ToolExecution, error: unknown): PreToolDecision {
 }
 
 /** Install the Auto preset and its review gate; preserve Session selection on application shutdown. */
-export function apply(ctx: Context): void {
+export function apply(ctx: Context, config?: Config): void {
+  const reviewerRoute = resolveReviewerRoute(config)
   // Retain the injected service while this context drains on disposal.
   const permissionPresets = ctx.permissionPresets
   let accepting = true
@@ -763,7 +799,7 @@ export function apply(ctx: Context): void {
           shown = new Map()
           shownBySession.set(agent.session, shown)
         }
-        const review = await classifyRisk(ctx, agent, exec, signal, shown).then(
+        const review = await classifyRisk(ctx, agent, exec, signal, shown, reviewerRoute).then(
           decision => ({ ok: true as const, decision }),
           (error: unknown) => ({ ok: false as const, error }),
         )
