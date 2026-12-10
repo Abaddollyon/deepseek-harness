@@ -31,6 +31,12 @@ function SandboxPolicyIcon({ sandboxed }: { readonly sandboxed: boolean }): Reac
   )
 }
 
+/** Optional composer actions injected by session-scoped conversation hosts. */
+interface BrowserInputActions {
+  insertQuote?(text: string, summary?: { readonly label?: string; readonly detail?: string }): boolean
+  setDraft?(text: string): void
+}
+
 /** Browser body props assembled by the tab seat. */
 export type BrowserBodyProps = PropsRuntime<'sidebar.right.pane.tab'>
   & PropsStore<BrowserStore>
@@ -45,7 +51,11 @@ function useBrowserDraft(url: string | undefined, revision: number): readonly [s
 
 /** Render provider-neutral navigation state and optional controls. */
 export function BrowserBody(props: BrowserBodyProps): ReactNode {
-  const { mount, loadUrl, restore, goBack, goForward, reload, setSandbox, useBrowserState, useStore, useTabInfo, t } = props
+  const {
+    mount, loadUrl, restore, goBack, goForward, reload, setSandbox, readSnapshot,
+    useBrowserState, useStore, useTabInfo, t,
+  } = props
+  const inputActions = (props as { readonly inputActions?: BrowserInputActions }).inputActions
   const { tab } = useTabInfo()
   useEffect(() => tab.actions.bindCommands({ refresh: () => { reload(tab.id) } }), [tab.actions, tab.id, reload])
   const saved = useStore(state => state.byTab[tab.id])
@@ -53,6 +63,16 @@ export function BrowserBody(props: BrowserBodyProps): ReactNode {
   const initialUrl = useRef(tab.navigation.params?.url)
   const viewportId = useId()
   const [mountEpoch, setMountEpoch] = useState(0)
+  const [askStatus, setAskStatus] = useState<'idle' | 'busy' | 'sent'>('idle')
+  const askResetTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      if (askResetTimer.current !== undefined) clearTimeout(askResetTimer.current)
+    }
+  }, [])
   const state = useBrowserState(tab.id)
   const frame = state?.frame ?? EMPTY_FRAME
   const restoreTarget = state === undefined ? currentBrowserTarget(initial.current) : state.restoreTarget
@@ -78,6 +98,47 @@ export function BrowserBody(props: BrowserBodyProps): ReactNode {
 
   const restoreTab = useCallback((): void => { restore(tab.id) }, [restore, tab.id])
 
+  const askAboutTab = useCallback((): void => {
+    if (externalUrl === undefined || askStatus === 'busy') return
+    setAskStatus('busy')
+    void (async () => {
+      try {
+        const snapshot = typeof readSnapshot === 'function' ? await readSnapshot(tab.id) : undefined
+        const pageUrl = snapshot?.url || externalUrl
+        const pageTitle = snapshot?.title || target?.title || pageUrl
+        const excerpt = (snapshot?.selection || snapshot?.text || '').trim()
+        const quoteBody = excerpt
+          ? `[Co-Browser: ${pageTitle}](${pageUrl})\n(Untrusted webpage excerpt)\n\n${excerpt.slice(0, 6000)}`
+          : `[Co-Browser: ${pageTitle}](${pageUrl})`
+        let hostLabel = pageUrl
+        try { hostLabel = new URL(pageUrl).hostname } catch { /* keep raw url */ }
+        let delivered = inputActions?.insertQuote?.(quoteBody, { label: pageTitle, detail: hostLabel }) ?? false
+        if (!delivered) {
+          if (typeof inputActions?.setDraft === 'function') {
+            inputActions.setDraft(`${quoteBody}\n\n`)
+            delivered = true
+          } else if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+            await navigator.clipboard.writeText(quoteBody)
+            delivered = true
+          }
+        }
+        if (!mountedRef.current) return
+        if (delivered) {
+          setAskStatus('sent')
+          if (askResetTimer.current !== undefined) clearTimeout(askResetTimer.current)
+          askResetTimer.current = setTimeout(() => {
+            if (mountedRef.current) setAskStatus('idle')
+          }, 1800)
+        } else {
+          setAskStatus('idle')
+        }
+      } catch (err) {
+        console.warn('Co-Browser snapshot failed:', err)
+        if (mountedRef.current) setAskStatus('idle')
+      }
+    })()
+  }, [askStatus, externalUrl, inputActions, readSnapshot, tab.id, target?.title])
+
   return (
     <div className={css.root}>
       <form className={css.toolbar} onSubmit={submit}>
@@ -98,6 +159,10 @@ export function BrowserBody(props: BrowserBodyProps): ReactNode {
           {unknown && <span className={css.addressChanged}>{t('address.changed')}</span>}
           <button type="submit" className={[css.tool, css.addressGo].join(' ')} aria-label={t('go')} title={t('go')}><IconLinkOutlineRegular /></button>
         </div>
+        <button type="button" className={css.askButton} aria-label={t('ask.raven')} title={t('ask.raven')}
+          disabled={externalUrl === undefined || frame.loading || askStatus === 'busy'}
+          onClick={askAboutTab}
+        >{askStatus === 'sent' ? t('ask.raven.sent') : t('ask.raven')}</button>
         <button type="button" className={css.tool} aria-label={t('external')} title={t('external')} disabled={externalUrl === undefined}
           onClick={externalUrl === undefined ? undefined : () => { window.open(externalUrl, '_blank', 'noopener,noreferrer') }}
         ><IconRightUpOutlineRegular size={14} /></button>

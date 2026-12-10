@@ -38,7 +38,12 @@ const absentState = {
 }
 
 function mountBrowser(navigation?: { readonly url?: string },
-  options: { initial?: BrowserTabState; createPage?: BrowserPageFactory; refreshShortcut?: ReturnType<BrowserBodyProps['useTabInfo']>['tab']['refreshShortcut'] } = {}) {
+  options: {
+    initial?: BrowserTabState
+    createPage?: BrowserPageFactory
+    refreshShortcut?: ReturnType<BrowserBodyProps['useTabInfo']>['tab']['refreshShortcut']
+    inputActions?: { insertQuote?(text: string, summary?: { label?: string; detail?: string }): boolean }
+  } = {}) {
   const store = createBrowserStore().create(`browser-body-test-${String(++mountSequence)}`)
   if (options.initial !== undefined) store.actions.replace(TAB, options.initial)
   const lifetime = new AbortController()
@@ -71,7 +76,9 @@ function mountBrowser(navigation?: { readonly url?: string },
         return useSyncExternalStore(state.subscribe, state.getSnapshot)
       },
     }
-  const renderBody = () => render(<BrowserBody {...props as BrowserBodyProps} />)
+  const renderBody = () => render(
+    <BrowserBody {...(options.inputActions ? { ...props, inputActions: options.inputActions } : props) as BrowserBodyProps} />,
+  )
   return {
     view: renderBody(), remount: renderBody, store, lifetime, injected, tabActions,
   }
@@ -278,6 +285,45 @@ describe('BrowserBody', () => {
     await waitFor(() => { expect(remounted.container.querySelector('iframe')?.getAttribute('src')).toBe('https://latest.example/path') })
     expect(remounted.getByRole('textbox')).toHaveProperty('value', 'https://latest.example/path')
     expect(mounted.store.getSnapshot().byTab[TAB]?.entries.at(-1)?.url).toBe('https://latest.example/path')
+  })
+
+  it('quotes a redacted tab snapshot into the active chat composer when clicking Ask Raven', async () => {
+    const insertQuote = vi.fn<(text: string, summary?: { label?: string; detail?: string }) => boolean>(() => true)
+    const state = createSnapshotStore<BrowserFrameState>({
+      ...emptyBrowserFrame(),
+      target: { kind: 'https', url: 'https://shop.example/gpu', title: 'GPU Deal' },
+      address: 'observed',
+    })
+    const readSnapshot = vi.fn(async () => ({
+      url: 'https://shop.example/gpu',
+      title: 'GPU Deal',
+      text: 'RTX 5070 Ti in stock EUR 849',
+      selection: '',
+      truncated: false,
+      capturedAt: '2026-12-09T16:15:00.000Z',
+    }))
+    const mounted = mountBrowser(undefined, {
+      inputActions: { insertQuote },
+      createPage: () => ({
+        presentation: { mount: () => () => {} },
+        frame: {
+          getSnapshot: () => state.getSnapshot(),
+          subscribe: listener => state.subscribe(listener),
+          loadUrl: vi.fn(),
+          goBack: vi.fn(),
+          goForward: vi.fn(),
+          reload: vi.fn(),
+          readSnapshot,
+          dispose: async () => {},
+        },
+      }),
+    })
+    const btn = mounted.view.getByRole('button', { name: zh['ask.raven'] })
+    fireEvent.click(btn)
+    await waitFor(() => { expect(insertQuote).toHaveBeenCalledTimes(1) })
+    expect(readSnapshot).toHaveBeenCalledTimes(1)
+    expect(insertQuote.mock.calls[0]?.[0]).toContain('[Co-Browser: GPU Deal](https://shop.example/gpu)')
+    expect(insertQuote.mock.calls[0]?.[0]).toContain('RTX 5070 Ti in stock EUR 849')
   })
 
 })
